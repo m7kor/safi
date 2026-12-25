@@ -6,11 +6,14 @@ license.workspace = true
 
 [features]
 default = []
-# Optional flag reserved for compiling ONNX Runtime DPDFNet inference without adding
-# external runtime DLL dependencies to the default Pure Rust build or `safi_apo.dll`.
-dpdfnet = []
+# Optional ONNX Runtime backend for Ceva DPDFNet models (48 kHz, 480-sample hops).
+# Off by default so standard builds and `safi_apo.dll` stay 100% Pure Rust with zero
+# external ONNX Runtime DLL dependency.
+dpdfnet = ["dep:ort", "dep:rustfft"]
 
 [dependencies]
 safi-core.workspace = true
 nnnoiseless.workspace = true
 realfft.workspace = true
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "api-18", "download-binaries", "tls-native"], optional = true }
+rustfft = { version = "6.4.1", optional = true }

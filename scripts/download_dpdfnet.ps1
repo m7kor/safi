@@ -32,7 +32,7 @@ foreach ($File in $Files) {
     Write-Host "Downloading $File -> $Dest ..."
     Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing
 
-    $ExpectedLine = $ChecksumLines | Where-Object { $_ -match "\s+$File$" } | Select-Object -First 1
+    $ExpectedLine = $ChecksumLines | Where-Object { $_ -match "\s+(?:\./)?$([regex]::Escape($File))$" } | Select-Object -First 1
     if ($ExpectedLine) {
         $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToUpperInvariant()
         $ActualHash = (Get-FileHash -Path $Dest -Algorithm SHA256).Hash.ToUpperInvariant()
