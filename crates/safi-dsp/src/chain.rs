@@ -32,6 +32,7 @@ pub struct SignalChain {
     spectrum: SpectrumAnalyzer,
     // Track previous enable states so re-enabling a module never replays stale buffers/envelopes.
     prev_master_bypass: bool,
+    prev_muted: bool,
     prev_hpf_enabled: bool,
     prev_denoise_enabled: bool,
     prev_expander_enabled: bool,
@@ -61,6 +62,7 @@ impl SignalChain {
             limiter: LookAheadLimiter::new(sr),
             spectrum: SpectrumAnalyzer::new(sample_rate),
             prev_master_bypass: false,
+            prev_muted: false,
             prev_hpf_enabled: false,
             prev_denoise_enabled: false,
             prev_expander_enabled: false,
@@ -98,6 +100,11 @@ impl SignalChain {
         let (input_peak_db, input_rms_db) = measure_block(frame);
 
         if cfg.muted {
+            if !self.prev_muted {
+                // Zero-allocation RT flush so pre-mute audio never replays on unmute.
+                self.reset_rt();
+                self.prev_muted = true;
+            }
             frame.fill(0.0);
             return TelemetrySnapshot {
                 input_peak_db,
@@ -116,6 +123,10 @@ impl SignalChain {
                 spectrum: [0.0; SPECTRUM_BARS],
             };
         }
+        if self.prev_muted {
+            self.reset_rt();
+            self.prev_muted = false;
+        }
 
         let mut denoise_reduction_db = 0.0_f32;
         let mut clipping = false;
@@ -124,7 +135,8 @@ impl SignalChain {
             self.prev_master_bypass = true;
         } else {
             if self.prev_master_bypass {
-                self.reset();
+                // Zero-allocation RT reset when leaving bypass.
+                self.reset_rt();
                 self.prev_master_bypass = false;
             }
 
@@ -151,7 +163,7 @@ impl SignalChain {
             // 3. AI Noise Suppressor (nnnoiseless — 1x Standard or 2x Ultra + VAD threshold)
             if cfg.denoise_enabled {
                 if !self.prev_denoise_enabled {
-                    self.denoiser.reset();
+                    self.denoiser.reset_rt();
                 }
                 let (_, pre_rms_db) = measure_block(frame);
                 self.denoiser.process_frame(
@@ -335,13 +347,24 @@ impl SignalChain {
         }
     }
 
+    /// Full cold reset (safe outside real-time audio callbacks; reallocates RNNoise state).
     pub fn reset(&mut self) {
+        self.reset_common();
+        self.denoiser.reset();
+    }
+
+    /// Zero-allocation real-time reset safe inside `APOProcess` / DSP worker threads.
+    pub fn reset_rt(&mut self) {
+        self.reset_common();
+        self.denoiser.reset_rt();
+    }
+
+    fn reset_common(&mut self) {
         self.dc_prev_in = 0.0;
         self.dc_prev_out = 0.0;
         self.smoothed_in_gain = 1.0;
         self.smoothed_out_gain = 1.0;
         self.hpf.reset();
-        self.denoiser.reset();
         self.expander.reset();
         self.gate.reset();
         self.deesser.reset();
@@ -509,6 +532,55 @@ mod tests {
         assert!(
             max_stale < 0.01,
             "Stale audio leaked from limiter delay buffer: {max_stale}"
+        );
+    }
+
+    #[test]
+    fn unmuting_does_not_replay_stale_pre_mute_audio() {
+        let mut chain = SignalChain::new(TARGET_SAMPLE_RATE);
+        let active_cfg = DspConfig {
+            denoise_enabled: false,
+            hpf_enabled: false,
+            expander_enabled: false,
+            gate_enabled: false,
+            deesser_enabled: false,
+            eq_enabled: false,
+            comp_enabled: false,
+            limiter_enabled: true,
+            muted: false,
+            ..DspConfig::default()
+        };
+        let muted_cfg = DspConfig {
+            muted: true,
+            ..active_cfg.clone()
+        };
+        let params = AtomicParams::from_config(&active_cfg);
+
+        // Fill limiter delay buffer with loud AC signal.
+        let mut burst = [0.0_f32; FRAME_SIZE_SAMPLES];
+        for (i, s) in burst.iter_mut().enumerate() {
+            *s = 0.8 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
+        }
+        let _ = chain.process_frame(&mut burst, &params);
+
+        // Engage mute with silence.
+        params.apply_config(&muted_cfg);
+        let mut muted_frame = [0.5_f32; FRAME_SIZE_SAMPLES];
+        let _ = chain.process_frame(&mut muted_frame, &params);
+        assert!(muted_frame.iter().all(|&s| s == 0.0));
+
+        // Unmute with silence: no pre-mute samples may replay!
+        params.apply_config(&active_cfg);
+        let mut after_unmute = [0.0_f32; FRAME_SIZE_SAMPLES];
+        let _ = chain.process_frame(&mut after_unmute, &params);
+        let max_leak = after_unmute
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0, f32::max);
+        assert!(
+            max_leak < 1e-5,
+            "Pre-mute audio leaked after unmute: {max_leak}"
         );
     }
 }

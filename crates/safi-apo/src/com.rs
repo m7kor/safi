@@ -415,19 +415,13 @@ unsafe extern "system" fn apo_reset(t: *mut c_void) -> i32 {
     o.pos = 0;
     S_OK
 }
-unsafe extern "system" fn apo_get_latency(t: *mut c_void, p_time: *mut i64) -> i32 {
+unsafe extern "system" fn apo_get_latency(_t: *mut c_void, p_time: *mut i64) -> i32 {
     if p_time.is_null() {
         return E_POINTER;
     }
-    let o = &*(t as *mut SafiApoComObject);
-    let cfg = o.params.snapshot();
-    // 10 ms FIFO buffering + 5 ms look-ahead limiter when enabled (in 100-ns REFERENCE_TIME units).
-    let ms = if cfg.limiter_enabled && !cfg.master_bypass {
-        15_i64
-    } else {
-        10_i64
-    };
-    *p_time = ms * 10_000;
+    // Report a constant worst-case latency (10 ms FIFO + 5 ms look-ahead limiter = 15 ms)
+    // so Windows' cached endpoint synchronization remains valid even if the user toggles the limiter.
+    *p_time = 15_i64 * 10_000;
     S_OK
 }
 unsafe extern "system" fn apo_get_reg_props(_t: *mut c_void, pp: *mut *mut c_void) -> i32 {
@@ -612,19 +606,11 @@ unsafe extern "system" fn rt_process(
             *d = out_sample;
         }
     } else {
-        // Fallback for partially overlapping buffers: sample-by-sample copy via raw pointers.
-        for i in 0..frames {
-            let s = ptr::read(in_ptr.add(i));
-            let out_sample = o.out_buf[o.pos];
-            o.in_buf[o.pos] = if s.is_finite() { s } else { 0.0 };
-            o.pos += 1;
-            if o.pos == FRAME_SIZE_SAMPLES {
-                o.out_buf.copy_from_slice(&o.in_buf);
-                let _ = o.chain.process_frame(&mut o.out_buf, &o.params);
-                o.pos = 0;
-            }
-            ptr::write(out_ptr.add(i), out_sample);
-        }
+        // Microsoft's APO contract requires either identical in-place pointers or disjoint buffers.
+        // Refuse partially overlapping ranges safely instead of risking overwriting unread input.
+        out_ref.u32_valid_frame_count = 0;
+        out_ref.u32_buffer_flags = BUFFER_SILENT;
+        return;
     }
 
     out_ref.u32_valid_frame_count = in_ref.u32_valid_frame_count;

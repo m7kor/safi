@@ -491,10 +491,11 @@ impl AudioEngine {
                         .map(|desc| desc.name() == target)
                         .unwrap_or(false)
                 })
-                .or_else(|| host.default_output_device()),
-            None => host.default_output_device(),
-        }
-        .ok_or_else(|| EngineError::DeviceNotFound("Output device".into()))?;
+                .ok_or_else(|| EngineError::DeviceNotFound(target.to_string()))?,
+            None => host
+                .default_output_device()
+                .ok_or_else(|| EngineError::DeviceNotFound("Default Output".into()))?,
+        };
 
         let out_cfg = dev
             .default_output_config()
@@ -509,7 +510,24 @@ impl AudioEngine {
         let cursor = Arc::new(AtomicUsize::new(0));
         let samples = Arc::new(samples);
         let rec = Arc::clone(&self.recorder);
+
+        // RAII guard ensures `is_playing` resets to false on any early error return.
+        struct PlaybackGuard<'a> {
+            rec: &'a MicTestRecorder,
+            armed: bool,
+        }
+        impl Drop for PlaybackGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.rec.set_playing(false, true);
+                }
+            }
+        }
         rec.set_playing(true, wet);
+        let mut play_guard = PlaybackGuard {
+            rec: &rec,
+            armed: true,
+        };
 
         let stream = match out_format {
             SampleFormat::F32 => {
@@ -597,6 +615,7 @@ impl AudioEngine {
         stream
             .play()
             .map_err(|e| EngineError::StreamError(e.to_string()))?;
+        play_guard.armed = false;
         self.playback_stream = Some(stream);
         Ok(())
     }

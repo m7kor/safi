@@ -23,7 +23,7 @@ impl LookAheadLimiter {
         let lookahead_samples = ((sr * 0.005).round() as usize).clamp(16, 1024);
         Self {
             delay_buf: vec![0.0; lookahead_samples],
-            peak_deque: VecDeque::with_capacity(lookahead_samples),
+            peak_deque: VecDeque::with_capacity(lookahead_samples + 1),
             sample_idx: 0,
             write_pos: 0,
             gain: 1.0,
@@ -64,17 +64,10 @@ impl LookAheadLimiter {
         }
 
         // O(1) amortized sliding-window maximum via monotonic decreasing deque.
+        // Expire out-of-window entries BEFORE pushing so capacity never grows past `lookahead_samples`.
         let win_len = self.delay_buf.len() as u64;
         let idx = self.sample_idx;
         self.sample_idx = idx.wrapping_add(1);
-        while let Some(&(_, v)) = self.peak_deque.back() {
-            if v <= abs_in {
-                self.peak_deque.pop_back();
-            } else {
-                break;
-            }
-        }
-        self.peak_deque.push_back((idx, abs_in));
         let expire_before = idx.saturating_sub(win_len.saturating_sub(1));
         while let Some(&(old_idx, _)) = self.peak_deque.front() {
             if old_idx < expire_before {
@@ -83,6 +76,14 @@ impl LookAheadLimiter {
                 break;
             }
         }
+        while let Some(&(_, v)) = self.peak_deque.back() {
+            if v <= abs_in {
+                self.peak_deque.pop_back();
+            } else {
+                break;
+            }
+        }
+        self.peak_deque.push_back((idx, abs_in));
         let window_peak = self.peak_deque.front().map(|&(_, v)| v).unwrap_or(0.0);
 
         // Small 0.09 dB internal headroom lets the exponential attack ramp finish strictly

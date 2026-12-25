@@ -1751,7 +1751,7 @@ impl SafiApp {
             .module_card(
                 "06",
                 "Comp & Limiter",
-                "Broadcast leveler + -1.0 dBTP",
+                "Broadcast leveler + -1.0 dBFS",
                 "mod-comp",
                 cfg.comp_enabled,
                 |app, _| {
@@ -1864,7 +1864,7 @@ impl SafiApp {
             .module_card(
                 "07",
                 "De-esser",
-                "Split-band sibilance control (5.8 kHz)",
+                "Split-band sibilance control (5.2 kHz)",
                 "mod-deesser",
                 cfg.deesser_enabled,
                 |app, _| {
@@ -1927,7 +1927,7 @@ impl SafiApp {
             .child(self.param_fader(
                 "lim-ceil",
                 "Ceiling",
-                format!("{:.1} dBTP", cfg.limiter_ceiling_db),
+                format!("{:.1} dBFS", cfg.limiter_ceiling_db),
                 (cfg.limiter_ceiling_db + 6.0) / 5.9,
                 |app| {
                     app.settings.dsp_config.limiter_ceiling_db =

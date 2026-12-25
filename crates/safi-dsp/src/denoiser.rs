@@ -41,11 +41,34 @@ impl Denoiser {
         self.last_vad
     }
 
-    /// Reinitialize internal RNNoise neural states cleanly.
+    /// Full cold reset (allocates new `DenoiseState` boxes).
+    /// Use **only** outside real-time audio callbacks (e.g. `IAudioProcessingObject::Reset`).
     pub fn reset(&mut self) {
         self.stage1 = DenoiseState::new();
         self.stage2 = DenoiseState::new();
         self.input_frame.fill(0.0);
+        self.mid_frame.fill(0.0);
+        self.output_frame.fill(0.0);
+        self.last_vad = 0.0;
+        self.vad_gain = 1.0;
+    }
+
+    /// Zero-allocation real-time reset safe inside `APOProcess` / DSP worker threads.
+    /// Clears scratch buffers and flushes RNNoise overlap-add windows with silent frames
+    /// without allocating or freeing any `Box<DenoiseState>`.
+    pub fn reset_rt(&mut self) {
+        self.input_frame.fill(0.0);
+        self.mid_frame.fill(0.0);
+        self.output_frame.fill(0.0);
+        // Two silent 480-sample passes drain the overlap-add synthesis buffer without reallocating.
+        for _ in 0..2 {
+            let _ = self
+                .stage1
+                .process_frame(&mut self.mid_frame, &self.input_frame);
+            let _ = self
+                .stage2
+                .process_frame(&mut self.output_frame, &self.input_frame);
+        }
         self.mid_frame.fill(0.0);
         self.output_frame.fill(0.0);
         self.last_vad = 0.0;
