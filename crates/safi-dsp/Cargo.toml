@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Optional flag reserved for compiling ONNX Runtime DPDFNet inference without adding
+# external runtime DLL dependencies to the default Pure Rust build or `safi_apo.dll`.
+dpdfnet = []
+
 [dependencies]
 safi-core.workspace = true
 nnnoiseless.workspace = true

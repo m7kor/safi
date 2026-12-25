@@ -1,4 +1,4 @@
-# SAFI (صافي) — v0.9.1
+# SAFI (صافي) — v0.10.0
 
 > **Pure signal. Zero bloat.**
 
@@ -22,6 +22,22 @@ A **Pure Rust** real-time voice processing system and native Windows **Audio Pro
 | `crates/safi-audio` | Real-time `cpal` (WASAPI `F32`/`I16`/`I32` on input, monitor output, and playback) engine with `LatencyMode`-driven ring buffers, explicit `DeviceNotFound` errors, RAII startup & playback guards, bidirectional **64-phase × 32-tap Blackman-Sinc Polyphase FIR `StreamingResampler`**, phase-preserving underflow handling, non-blocking **Dual DRY/WET Mic Test Recorder** (with `dropped_frames` surfaced in UI), and atomic WAV export |
 | `crates/safi-apo` | Pure Rust Windows COM **APO (`safi_apo.dll`)** implementing `IAudioProcessingObject`, `IAudioProcessingObjectRT` (alias-safe in-place + disjoint + safe refusal of partial overlap with `REJECTED_OVERLAP_BUFFERS` counter + `BUFFER_SILENT`-aware double-buffered 480-sample FIFO), `IAudioProcessingObjectConfiguration`, **`IAudioSystemEffects` (incl. `Initialize`)**, strict `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` validation (incl. `SubFormat`, `dwChannelMask`, `wValidBitsPerSample`, `nBlockAlign`, `nAvgBytesPerSec`), constant worst-case `GetLatency()` (`15 ms`), `APO_REG_PROPERTIES` (`CoTaskMemAlloc`), and managed live-sync watcher |
 | `crates/safi-ui` | Responsive **GPUI CE 0.3.0** dark studio console with dynamic `2×3` / `3×2` reflow, live waveform & spectrum, `NR dB` badge, `MIC TEST (A/B)` with `dropped_frames` badge, custom presets, 3 accent themes, error banners, native **System Tray** icon, and **`--doctor`** diagnostic CLI |
+
+---
+
+## Optional DPDFNet AI Models (Apache-2.0)
+
+SAFI supports selecting **RNNoise** (built-in Pure Rust), **DPDFNet-2** (`dpdfnet2_48khz_hr.onnx`, ~10.5 MB, lighter), and **DPDFNet-8** (`dpdfnet8_48khz_hr.onnx`, ~14.9 MB, highest quality) — models by Ceva (`ceva-ip/DPDFNet`) distributed via `Fovty/HushMic` releases (both natively `48 kHz` mono, `480`-sample hops).
+
+```powershell
+# Download and SHA-256 verify DPDFNet models into %APPDATA%\SAFI\models\
+.\scripts\download_dpdfnet.ps1 -Model all
+
+# Confirm detection
+cargo run -p safi-ui -- --doctor
+```
+
+> **Note:** Default builds and `safi_apo.dll` stay 100% Pure Rust (`nnnoiseless`) with zero ONNX Runtime DLL dependency. Selecting a DPDFNet model without the optional `dpdfnet` inference runtime feature or `.onnx` file automatically falls back to RNNoise with zero audio interruption.
 
 ---
 

@@ -3,6 +3,7 @@ pub mod chain;
 pub mod compressor;
 pub mod deesser;
 pub mod denoiser;
+pub mod dpdfnet;
 pub mod eq;
 pub mod expander;
 pub mod gate;

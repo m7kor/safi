@@ -3,7 +3,7 @@ pub mod preset;
 pub mod settings;
 pub mod telemetry;
 
-pub use params::{sanitize_f32, AtomicParams, DspConfig};
+pub use params::{sanitize_f32, AtomicParams, DenoiserModel, DspConfig};
 pub use preset::{
     builtin_presets, delete_custom_preset, generate_unique_preset_id, load_custom_presets,
     validate_preset_id, Preset,

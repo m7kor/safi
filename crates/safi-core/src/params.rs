@@ -1,6 +1,76 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
+
+/// Selectable AI noise suppression model backend.
+///
+/// - `Rnnoise`: built-in 100% Pure Rust (`nnnoiseless`), zero external files or DLLs.
+/// - `DpdfNet2`: Ceva DPDFNet-2 48 kHz (`dpdfnet2_48khz_hr.onnx`, Apache-2.0, ~10.5 MB, lighter).
+/// - `DpdfNet8`: Ceva DPDFNet-8 48 kHz (`dpdfnet8_48khz_hr.onnx`, Apache-2.0, ~14.9 MB, highest quality).
+///
+/// When a DPDFNet model is selected without the optional `dpdfnet` runtime feature or its
+/// `.onnx` file present, SAFI gracefully falls back to `Rnnoise` with zero audio interruption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenoiserModel {
+    #[default]
+    Rnnoise,
+    DpdfNet2,
+    DpdfNet8,
+}
+
+impl DenoiserModel {
+    pub const ALL: [DenoiserModel; 3] = [Self::Rnnoise, Self::DpdfNet2, Self::DpdfNet8];
+
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Rnnoise => 0,
+            Self::DpdfNet2 => 1,
+            Self::DpdfNet8 => 2,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::DpdfNet2,
+            2 => Self::DpdfNet8,
+            _ => Self::Rnnoise,
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Rnnoise => "RNNoise",
+            Self::DpdfNet2 => "DPDFNet-2",
+            Self::DpdfNet8 => "DPDFNet-8",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Rnnoise => "RNNoise (Pure Rust, built-in)",
+            Self::DpdfNet2 => "DPDFNet-2 (48 kHz, Light, Apache-2.0)",
+            Self::DpdfNet8 => "DPDFNet-8 (48 kHz, HQ, Apache-2.0)",
+        }
+    }
+
+    pub const fn onnx_filename(self) -> Option<&'static str> {
+        match self {
+            Self::Rnnoise => None,
+            Self::DpdfNet2 => Some("dpdfnet2_48khz_hr.onnx"),
+            Self::DpdfNet8 => Some("dpdfnet8_48khz_hr.onnx"),
+        }
+    }
+
+    /// Default directory where optional DPDFNet `.onnx` models are stored (`%APPDATA%\SAFI\models`).
+    pub fn models_dir() -> PathBuf {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("SAFI").join("models");
+        }
+        PathBuf::from("models")
+    }
+}
 
 /// Guard against NaN / Infinity and clamp to `[min, max]`.
 #[inline]
@@ -29,8 +99,9 @@ pub struct DspConfig {
     pub hpf_enabled: bool,
     pub hpf_cutoff_hz: f32,
 
-    // AI Noise Suppressor (nnnoiseless)
+    // AI Noise Suppressor (nnnoiseless or optional DPDFNet model)
     pub denoise_enabled: bool,
+    pub denoiser_model: DenoiserModel,
     /// Wet/dry suppression amount (0.0 = dry, 1.0 = full suppression).
     pub denoise_strength: f32,
     /// Voice activity attenuation threshold (0.0..=1.0).
@@ -82,6 +153,7 @@ impl Default for DspConfig {
             hpf_cutoff_hz: 80.0,
 
             denoise_enabled: true,
+            denoiser_model: DenoiserModel::Rnnoise,
             denoise_strength: 0.90,
             denoise_vad_threshold: 0.55,
             denoise_ultra: false,
@@ -194,6 +266,7 @@ pub struct AtomicParams {
     hpf_cutoff_hz: AtomicU32,
 
     denoise_enabled: AtomicBool,
+    denoiser_model: AtomicU8,
     denoise_strength: AtomicU32,
     denoise_vad_threshold: AtomicU32,
     denoise_ultra: AtomicBool,
@@ -247,6 +320,7 @@ impl AtomicParams {
             hpf_cutoff_hz: AtomicU32::new(c.hpf_cutoff_hz.to_bits()),
 
             denoise_enabled: AtomicBool::new(c.denoise_enabled),
+            denoiser_model: AtomicU8::new(c.denoiser_model.as_u8()),
             denoise_strength: AtomicU32::new(c.denoise_strength.to_bits()),
             denoise_vad_threshold: AtomicU32::new(c.denoise_vad_threshold.to_bits()),
             denoise_ultra: AtomicBool::new(c.denoise_ultra),
@@ -296,6 +370,8 @@ impl AtomicParams {
 
         self.denoise_enabled
             .store(c.denoise_enabled, Ordering::Relaxed);
+        self.denoiser_model
+            .store(c.denoiser_model.as_u8(), Ordering::Relaxed);
         store_f32(&self.denoise_strength, c.denoise_strength);
         store_f32(&self.denoise_vad_threshold, c.denoise_vad_threshold);
         self.denoise_ultra.store(c.denoise_ultra, Ordering::Relaxed);
@@ -368,6 +444,7 @@ impl AtomicParams {
             hpf_cutoff_hz: load_f32(&self.hpf_cutoff_hz),
 
             denoise_enabled: self.denoise_enabled.load(Ordering::Relaxed),
+            denoiser_model: DenoiserModel::from_u8(self.denoiser_model.load(Ordering::Relaxed)),
             denoise_strength: load_f32(&self.denoise_strength),
             denoise_vad_threshold: load_f32(&self.denoise_vad_threshold),
             denoise_ultra: self.denoise_ultra.load(Ordering::Relaxed),
@@ -428,6 +505,9 @@ impl AtomicParams {
     }
     pub fn set_denoise_enabled(&self, v: bool) {
         self.write_single(|| self.denoise_enabled.store(v, Ordering::Relaxed));
+    }
+    pub fn set_denoiser_model(&self, model: DenoiserModel) {
+        self.write_single(|| self.denoiser_model.store(model.as_u8(), Ordering::Relaxed));
     }
     pub fn set_denoise_strength(&self, v: f32) {
         self.write_single(|| store_f32(&self.denoise_strength, sanitize_f32(v, 0.9, 0.0, 1.0)));

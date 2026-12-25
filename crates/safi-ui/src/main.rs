@@ -10,8 +10,8 @@ use safi_audio::{
 };
 use safi_core::{
     builtin_presets, delete_custom_preset, generate_unique_preset_id, load_custom_presets,
-    AccentTheme, AppSettings, AtomicParams, AtomicTelemetry, DspConfig, LatencyMode, Preset,
-    TelemetrySnapshot, TARGET_SAMPLE_RATE,
+    AccentTheme, AppSettings, AtomicParams, AtomicTelemetry, DenoiserModel, DspConfig, LatencyMode,
+    Preset, TelemetrySnapshot, TARGET_SAMPLE_RATE,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -1587,6 +1587,54 @@ impl SafiApp {
             ))
             .child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(div().flex().items_center().gap(px(4.0)).children(
+                        DenoiserModel::ALL.into_iter().map(|model| {
+                            let selected = cfg.denoiser_model == model;
+                            let id =
+                                ElementId::Name(format!("denoise-model-{}", model.as_u8()).into());
+                            div()
+                                .id(id)
+                                .flex_1()
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(if selected { t.accent } else { t.border })
+                                .bg(if selected { t.accent_dim } else { t.control_bg })
+                                .text_xs()
+                                .text_color(if selected { t.accent } else { t.text_muted })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.settings.dsp_config.denoiser_model = model;
+                                    app.params.set_denoiser_model(model);
+                                    app.persist_settings();
+                                    let st = safi_dsp::dpdfnet::check_model_status(model);
+                                    if !st.is_ready() {
+                                        app.set_notice(
+                                            NoticeKind::Warn,
+                                            format!(
+                                                "{}: {} — run scripts/download_dpdfnet.ps1",
+                                                model.short_label(),
+                                                st.short_text()
+                                            ),
+                                        );
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(model.short_label())
+                        }),
+                    ))
+                    .child(div().text_xs().text_color(t.text_muted).child(
+                        safi_dsp::dpdfnet::check_model_status(cfg.denoiser_model).short_text(),
+                    )),
+            )
+            .child(
+                div()
                     .mt_auto()
                     .flex()
                     .items_center()
@@ -2729,10 +2777,11 @@ fn run_doctor() {
     println!("Schema version: {}", settings.schema_version);
     println!("Latency mode  : {:?}", settings.latency_mode);
     println!(
-        "DSP flags     : bypass={} muted={} denoise={} (ultra={} str={:.0}% vad={:.0}%) exp={} deess={} eq={} comp={} lim={}",
+        "DSP flags     : bypass={} muted={} denoise={} (model={} ultra={} str={:.0}% vad={:.0}%) exp={} deess={} eq={} comp={} lim={}",
         cfg.master_bypass,
         cfg.muted,
         cfg.denoise_enabled,
+        cfg.denoiser_model.short_label(),
         cfg.denoise_ultra,
         cfg.denoise_strength * 100.0,
         cfg.denoise_vad_threshold * 100.0,
@@ -2742,6 +2791,10 @@ fn run_doctor() {
         cfg.comp_enabled,
         cfg.limiter_enabled,
     );
+    println!("AI models dir : {}", DenoiserModel::models_dir().display());
+    for (model, status) in safi_dsp::dpdfnet::model_inventory() {
+        println!("  - {:<10}: {}", model.short_label(), status.short_text());
+    }
     if !warnings.is_empty() {
         println!("Warnings      :");
         for w in warnings {
