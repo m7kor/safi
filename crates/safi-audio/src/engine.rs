@@ -41,6 +41,7 @@ pub struct AudioEngine {
     dropped_input_samples: Arc<AtomicU64>,
     dropped_output_samples: Arc<AtomicU64>,
     output_underruns: Arc<AtomicU64>,
+    last_stream_error: Arc<std::sync::Mutex<Option<String>>>,
     input_stream: Option<Stream>,
     output_stream: Option<Stream>,
     playback_stream: Option<Stream>,
@@ -64,6 +65,7 @@ impl AudioEngine {
             dropped_input_samples: Arc::new(AtomicU64::new(0)),
             dropped_output_samples: Arc::new(AtomicU64::new(0)),
             output_underruns: Arc::new(AtomicU64::new(0)),
+            last_stream_error: Arc::new(std::sync::Mutex::new(None)),
             input_stream: None,
             output_stream: None,
             playback_stream: None,
@@ -100,6 +102,14 @@ impl AudioEngine {
 
     pub fn active_output_name(&self) -> Option<&str> {
         self.active_output_name.as_deref()
+    }
+
+    /// Consume the most recent microphone/stream error reported by CPAL (non-blocking).
+    pub fn take_stream_error(&self) -> Option<String> {
+        self.last_stream_error
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.take())
     }
 
     /// Start capturing from `input_name` (resampling to 48 kHz internally if needed)
@@ -166,6 +176,12 @@ impl AudioEngine {
         let dropped_f32 = Arc::clone(&self.dropped_input_samples);
         let dropped_i16 = Arc::clone(&self.dropped_input_samples);
         let dropped_i32 = Arc::clone(&self.dropped_input_samples);
+        let err_f32 = Arc::clone(&self.last_stream_error);
+        let err_i16 = Arc::clone(&self.last_stream_error);
+        let err_i32 = Arc::clone(&self.last_stream_error);
+        if let Ok(mut g) = self.last_stream_error.lock() {
+            *g = None;
+        }
 
         let input_stream = match in_format {
             SampleFormat::F32 => {
@@ -186,6 +202,9 @@ impl AudioEngine {
                         move |err| {
                             if start_time.elapsed() > Duration::from_millis(300) {
                                 tracing::error!("Input stream error: {err}");
+                                if let Ok(mut g) = err_f32.try_lock() {
+                                    *g = Some(err.to_string());
+                                }
                             }
                         },
                         None,
@@ -214,6 +233,9 @@ impl AudioEngine {
                         move |err| {
                             if start_time.elapsed() > Duration::from_millis(300) {
                                 tracing::error!("Input stream error: {err}");
+                                if let Ok(mut g) = err_i16.try_lock() {
+                                    *g = Some(err.to_string());
+                                }
                             }
                         },
                         None,
@@ -242,6 +264,9 @@ impl AudioEngine {
                         move |err| {
                             if start_time.elapsed() > Duration::from_millis(300) {
                                 tracing::error!("Input stream error: {err}");
+                                if let Ok(mut g) = err_i32.try_lock() {
+                                    *g = Some(err.to_string());
+                                }
                             }
                         },
                         None,

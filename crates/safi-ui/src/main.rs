@@ -145,8 +145,17 @@ impl SafiApp {
                 .update(cx, |app, cx| {
                     app.snap = app.telemetry.snapshot();
                     app.rec_status = app.recorder.status();
+                    let mut dirty = app.engine.is_running() || app.rec_status.is_playing;
+
+                    if let Some(err) = app.engine.take_stream_error() {
+                        app.set_notice(NoticeKind::Error, format!("Mic stream error: {err}"));
+                        dirty = true;
+                    }
 
                     if let Some(actions) = app.tray.as_ref().map(|t| t.poll_actions()) {
+                        if !actions.is_empty() {
+                            dirty = true;
+                        }
                         for action in actions {
                             match action {
                                 TrayAction::ShowWindow => cx.activate(true),
@@ -169,7 +178,9 @@ impl SafiApp {
                         }
                     }
 
-                    cx.notify();
+                    if dirty {
+                        cx.notify();
+                    }
                 })
                 .is_ok();
             if !keep_going {
