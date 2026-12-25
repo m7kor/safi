@@ -42,6 +42,11 @@ if (-not [string]::IsNullOrWhiteSpace($MicGuid)) {
                 } elseif ("$currentSfx" -eq $clsid) {
                     $rk.DeleteValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0", $false)
                 }
+
+                # Remove orphaned PKEY_SFX_ProcessingModes_Supported_For_Streaming added by install_apo.ps1
+                if ("$currentSfx" -eq $clsid -or [string]::IsNullOrWhiteSpace("$currentSfx")) {
+                    $rk.DeleteValue("{d3993a3f-99c2-4402-b5ec-a92a0367664b},5", $false)
+                }
             } finally {
                 $rk.Close()
             }
