@@ -29,6 +29,14 @@ pub const IID_ISYSTEM_EFFECTS: Guid = Guid::new(
 /// Returned by `IsInputFormatSupported` / `IsOutputFormatSupported` for incompatible formats.
 pub const APOERR_FORMAT_NOT_SUPPORTED: i32 = 0x887D_0003_u32 as i32;
 
+/// Microsoft `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` (`00000003-0000-0010-8000-00aa00389b71`).
+pub const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: Guid = Guid::new(
+    0x0000_0003,
+    0x0000,
+    0x0010,
+    [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+);
+
 /// Minimal `WAVEFORMATEX` header matching Windows `mmreg.h`.
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +48,16 @@ pub struct WaveFormatEx {
     pub n_block_align: u16,
     pub w_bits_per_sample: u16,
     pub cb_size: u16,
+}
+
+/// Full `WAVEFORMATEXTENSIBLE` header matching Windows `mmreg.h`.
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy)]
+pub struct WaveFormatExtensible {
+    pub format: WaveFormatEx,
+    pub w_valid_bits_per_sample: u16,
+    pub dw_channel_mask: u32,
+    pub sub_format: Guid,
 }
 
 /// Official `IAudioMediaType` vtable prefix (slots 0..=5).
@@ -54,15 +72,56 @@ pub struct IAudioMediaTypeVtbl {
     pub get_audio_format: unsafe extern "system" fn(*mut c_void) -> *const WaveFormatEx,
 }
 
-/// Validate that a `WAVEFORMATEX` matches SAFI's exact internal contract:
-/// **Mono (1 ch), Float32 (32-bit IEEE_FLOAT or EXTENSIBLE), 48,000 Hz**.
+/// Validate a `WAVEFORMATEX` pointer (and `WAVEFORMATEXTENSIBLE` extension when `wFormatTag == 0xFFFE`).
+/// Accepts **only** `Mono (1 ch), Float32 (32-bit IEEE_FLOAT), 48,000 Hz` with exact block alignment
+/// and byte rate.
+///
+/// # Safety
+/// If `fmt_ptr` is non-null and has `w_format_tag == 0xFFFE && cb_size >= 22`, it must point to a
+/// readable `WaveFormatExtensible`.
 #[inline]
-pub fn is_supported_mono_f32_48k(fmt: &WaveFormatEx) -> bool {
+pub unsafe fn is_supported_mono_f32_48k_ptr(fmt_ptr: *const WaveFormatEx) -> bool {
+    if fmt_ptr.is_null() {
+        return false;
+    }
+    let fmt = *fmt_ptr;
     let tag = fmt.w_format_tag;
     let ch = fmt.n_channels;
     let sr = fmt.n_samples_per_sec;
     let bits = fmt.w_bits_per_sample;
-    (tag == 3 || tag == 0xFFFE) && ch == 1 && sr == TARGET_SAMPLE_RATE && bits == 32
+    let align = fmt.n_block_align;
+    let avg = fmt.n_avg_bytes_per_sec;
+    let cb = fmt.cb_size;
+
+    if ch != 1 || sr != TARGET_SAMPLE_RATE || bits != 32 {
+        return false;
+    }
+    if align != 4 || avg != TARGET_SAMPLE_RATE * 4 {
+        return false;
+    }
+
+    match tag {
+        3 => true, // WAVE_FORMAT_IEEE_FLOAT
+        0xFFFE => {
+            if cb < 22 {
+                return false;
+            }
+            let ext = *(fmt_ptr as *const WaveFormatExtensible);
+            let valid_bits = ext.w_valid_bits_per_sample;
+            let sub = ext.sub_format;
+            valid_bits == 32 && sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+        }
+        _ => false,
+    }
+}
+
+/// Convenience safe helper for plain `WAVEFORMATEX` headers (`tag == 3`).
+#[inline]
+pub fn is_supported_mono_f32_48k(fmt: &WaveFormatEx) -> bool {
+    if fmt.w_format_tag == 0xFFFE {
+        return false; // Must use pointer check so `WAVEFORMATEXTENSIBLE` SubFormat is verified!
+    }
+    unsafe { is_supported_mono_f32_48k_ptr(fmt as *const WaveFormatEx) }
 }
 
 /// Official `IAudioSystemEffects` vtable from `audioenginebaseapo.h` (including `Initialize` at slot 3).
@@ -353,12 +412,19 @@ unsafe extern "system" fn apo_reset(t: *mut c_void) -> i32 {
     o.pos = 0;
     S_OK
 }
-unsafe extern "system" fn apo_get_latency(_t: *mut c_void, p_time: *mut i64) -> i32 {
+unsafe extern "system" fn apo_get_latency(t: *mut c_void, p_time: *mut i64) -> i32 {
     if p_time.is_null() {
         return E_POINTER;
     }
-    // 10 ms frame latency in 100-nanosecond REFERENCE_TIME units.
-    *p_time = 100_000;
+    let o = &*(t as *mut SafiApoComObject);
+    let cfg = o.params.snapshot();
+    // 10 ms FIFO buffering + 5 ms look-ahead limiter when enabled (in 100-ns REFERENCE_TIME units).
+    let ms = if cfg.limiter_enabled && !cfg.master_bypass {
+        15_i64
+    } else {
+        10_i64
+    };
+    *p_time = ms * 10_000;
     S_OK
 }
 unsafe extern "system" fn apo_get_reg_props(_t: *mut c_void, pp: *mut *mut c_void) -> i32 {
@@ -418,8 +484,7 @@ unsafe extern "system" fn apo_is_fmt(
     if fmt_ptr.is_null() {
         return APOERR_FORMAT_NOT_SUPPORTED;
     }
-    let fmt = *fmt_ptr;
-    if is_supported_mono_f32_48k(&fmt) {
+    if is_supported_mono_f32_48k_ptr(fmt_ptr) {
         *out = req;
         S_OK
     } else {

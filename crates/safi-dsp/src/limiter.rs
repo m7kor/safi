@@ -1,7 +1,7 @@
 use safi_core::{db_to_linear, linear_to_db};
 
-/// Look-ahead transparent brickwall limiter (5 ms delay line @ 48 kHz = 240 samples).
-/// Smoothly reduces gain *before* peaks arrive, then guarantees output never exceeds `ceiling_db`.
+/// Look-ahead transparent brickwall limiter (5 ms delay line @ 48 kHz = 240 samples)
+/// with a true sliding-window peak detector spanning the entire look-ahead buffer.
 pub struct LookAheadLimiter {
     delay_buf: Vec<f32>,
     write_pos: usize,
@@ -9,6 +9,7 @@ pub struct LookAheadLimiter {
     attack_coeff: f32,
     release_coeff: f32,
     last_gr_db: f32,
+    safety_clamps: u64,
 }
 
 impl LookAheadLimiter {
@@ -19,9 +20,10 @@ impl LookAheadLimiter {
             delay_buf: vec![0.0; lookahead_samples],
             write_pos: 0,
             gain: 1.0,
-            attack_coeff: 1.0 - (-1.0 / (0.001 * sr)).exp(), // 1 ms look-ahead ramp
+            attack_coeff: 1.0 - (-1.0 / (0.0008 * sr)).exp(), // 0.8 ms fast pre-ramp
             release_coeff: 1.0 - (-1.0 / (0.080 * sr)).exp(), // 80 ms transparent release
             last_gr_db: 0.0,
+            safety_clamps: 0,
         }
     }
 
@@ -31,11 +33,15 @@ impl LookAheadLimiter {
     }
 
     #[inline]
+    pub fn safety_clamps(&self) -> u64 {
+        self.safety_clamps
+    }
+
+    #[inline]
     pub fn process(&mut self, sample: f32, ceiling_db: f32) -> (f32, bool) {
         let ceiling = db_to_linear(ceiling_db.clamp(-6.0, -0.1));
         let safe_in = if sample.is_finite() { sample } else { 0.0 };
 
-        // Read delayed sample while inspecting incoming peak ahead of time
         let delayed = self.delay_buf[self.write_pos];
         self.delay_buf[self.write_pos] = safe_in;
         self.write_pos += 1;
@@ -43,9 +49,17 @@ impl LookAheadLimiter {
             self.write_pos = 0;
         }
 
-        let peak = safe_in.abs().max(delayed.abs());
-        let target_gain = if peak > ceiling && peak > 1e-6 {
-            (ceiling / peak).clamp(0.0, 1.0)
+        // True full-window peak detector across the entire 5 ms look-ahead buffer.
+        let mut window_peak = 0.0_f32;
+        for &v in &self.delay_buf {
+            let a = v.abs();
+            if a > window_peak {
+                window_peak = a;
+            }
+        }
+
+        let target_gain = if window_peak > ceiling && window_peak > 1e-6 {
+            (ceiling / window_peak).clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -61,6 +75,7 @@ impl LookAheadLimiter {
         let mut out = delayed * self.gain;
         let hit_ceiling = out.abs() > ceiling;
         if hit_ceiling {
+            self.safety_clamps += 1;
             out = out.clamp(-ceiling, ceiling);
         }
         (out, hit_ceiling)
@@ -71,5 +86,30 @@ impl LookAheadLimiter {
         self.write_pos = 0;
         self.gain = 1.0;
         self.last_gr_db = 0.0;
+        self.safety_clamps = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn impulse_is_contained_below_ceiling() {
+        let mut lim = LookAheadLimiter::new(48_000.0);
+        let ceiling_db = -1.0;
+        let ceiling = db_to_linear(ceiling_db);
+        let mut max_out = 0.0_f32;
+
+        for i in 0..1024 {
+            let x = if i == 100 { 4.0 } else { 0.0 };
+            let (y, _) = lim.process(x, ceiling_db);
+            max_out = max_out.max(y.abs());
+        }
+        assert!(
+            max_out <= ceiling + 1e-4,
+            "Impulse exceeded ceiling: {max_out} > {ceiling}"
+        );
+        assert!(lim.last_gain_reduction_db() < 0.0);
     }
 }

@@ -1,47 +1,94 @@
 use safi_core::{db_to_linear, linear_to_db};
 
-/// EasyEffects-inspired smooth downward expander.
-/// Gently attenuates low-level background noise below `threshold_db` without
-/// slamming to zero mid-sentence like a hard noise gate.
+/// EasyEffects-inspired smooth downward expander with sample-rate-derived attack/release
+/// gain smoothing and 4 dB hysteresis so quiet speech endings remain natural.
 pub struct DownwardExpander {
-    attack_coeff: f32,
-    release_coeff: f32,
+    env_attack_coeff: f32,
+    env_release_coeff: f32,
+    gain_attack_coeff: f32,
+    gain_release_coeff: f32,
     env_db: f32,
     gain: f32,
+    active: bool,
 }
 
 impl DownwardExpander {
     pub fn new(sample_rate: f32) -> Self {
         let sr = sample_rate.max(1.0);
         Self {
-            attack_coeff: 1.0 - (-1.0 / (0.004 * sr)).exp(), // 4 ms smooth open
-            release_coeff: 1.0 - (-1.0 / (0.140 * sr)).exp(), // 140 ms natural tail
+            env_attack_coeff: 1.0 - (-1.0 / (0.004 * sr)).exp(), // 4 ms detector attack
+            env_release_coeff: 1.0 - (-1.0 / (0.140 * sr)).exp(), // 140 ms detector release
+            gain_attack_coeff: 1.0 - (-1.0 / (0.005 * sr)).exp(), // 5 ms gain open
+            gain_release_coeff: 1.0 - (-1.0 / (0.160 * sr)).exp(), // 160 ms smooth gain close
             env_db: -120.0,
             gain: 1.0,
+            active: false,
         }
     }
 
     #[inline]
     pub fn process(&mut self, sample: f32, threshold_db: f32, ratio: f32) -> f32 {
         let level_db = linear_to_db(sample.abs());
-        let coeff = if level_db > self.env_db {
-            self.attack_coeff
+        let env_coeff = if level_db > self.env_db {
+            self.env_attack_coeff
         } else {
-            self.release_coeff
+            self.env_release_coeff
         };
-        self.env_db += (level_db - self.env_db) * coeff;
+        self.env_db += (level_db - self.env_db) * env_coeff;
+
+        // 4 dB hysteresis prevents chatter near threshold
+        if self.env_db >= threshold_db {
+            self.active = true;
+        } else if self.env_db < threshold_db - 4.0 {
+            self.active = false;
+        }
 
         let r = ratio.max(1.0);
-        let below_db = (threshold_db - self.env_db).max(0.0);
-        // Cap maximum downward attenuation at -24 dB so transitions always stay organic.
+        let below_db = if self.active {
+            0.0
+        } else {
+            (threshold_db - self.env_db).max(0.0)
+        };
         let atten_db = -(below_db * (1.0 - 1.0 / r)).clamp(0.0, 24.0);
         let target_gain = db_to_linear(atten_db);
-        self.gain += (target_gain - self.gain) * 0.08;
+
+        let g_coeff = if target_gain > self.gain {
+            self.gain_attack_coeff
+        } else {
+            self.gain_release_coeff
+        };
+        self.gain += (target_gain - self.gain) * g_coeff;
         sample * self.gain
     }
 
     pub fn reset(&mut self) {
         self.env_db = -120.0;
         self.gain = 1.0;
+        self.active = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loud_speech_passes_cleanly_while_low_noise_is_attenuated() {
+        let sr = 48_000.0;
+        let mut exp = DownwardExpander::new(sr);
+        let mut loud_out = 0.0_f32;
+        for i in 0..4800 {
+            let y = exp.process(0.4, -36.0, 3.0);
+            if i > 2400 {
+                loud_out = y;
+            }
+        }
+        assert!(loud_out > 0.39, "Loud speech attenuated: {loud_out}");
+
+        let mut quiet_out = 1.0_f32;
+        for _ in 0..48_000 {
+            quiet_out = exp.process(0.001, -36.0, 3.0); // -60 dBFS
+        }
+        assert!(quiet_out < 0.0004, "Low noise not reduced: {quiet_out}");
     }
 }

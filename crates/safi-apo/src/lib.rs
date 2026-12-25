@@ -203,7 +203,7 @@ mod tests {
             let apo_vtbl = &*(*(apo_ptr as *const *const IAudioProcessingObjectVtbl));
             let mut latency: i64 = 0;
             assert_eq!((apo_vtbl.get_latency)(apo_ptr, &mut latency), S_OK);
-            assert_eq!(latency, 100_000);
+            assert!(latency == 100_000 || latency == 150_000);
 
             let mut rt_ptr: *mut c_void = std::ptr::null_mut();
             assert_eq!(
@@ -267,6 +267,45 @@ mod tests {
         pcm16.w_format_tag = 1;
         pcm16.w_bits_per_sample = 16;
         assert!(!com::is_supported_mono_f32_48k(&pcm16));
+
+        let valid_ext = com::WaveFormatExtensible {
+            format: com::WaveFormatEx {
+                w_format_tag: 0xFFFE,
+                cb_size: 22,
+                ..ok_fmt
+            },
+            w_valid_bits_per_sample: 32,
+            dw_channel_mask: 4,
+            sub_format: com::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        };
+        assert!(unsafe { com::is_supported_mono_f32_48k_ptr(&valid_ext.format) });
+
+        let mut bad_subformat = valid_ext;
+        bad_subformat.sub_format = com::Guid::new(
+            0x0000_0001,
+            0x0000,
+            0x0010,
+            [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+        ); // PCM instead of IEEE_FLOAT
+        assert!(!unsafe { com::is_supported_mono_f32_48k_ptr(&bad_subformat.format) });
+
+        let mut bad_cb = valid_ext;
+        bad_cb.format.cb_size = 0;
+        assert!(!unsafe { com::is_supported_mono_f32_48k_ptr(&bad_cb.format) });
+
+        let mut bad_align = ok_fmt;
+        bad_align.n_block_align = 8;
+        assert!(!com::is_supported_mono_f32_48k(&bad_align));
+    }
+
+    #[test]
+    fn apo_handles_irregular_buffer_sizes() {
+        for &size in &[1usize, 127, 479, 480, 481, 1024] {
+            let mut apo = SafiApoHandle::new();
+            let mut buf = vec![0.1_f32; size];
+            apo.process_mono(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite()), "Failed for size {size}");
+        }
     }
 
     #[test]

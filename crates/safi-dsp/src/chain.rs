@@ -225,8 +225,12 @@ impl SignalChain {
             *dst = max_a.sqrt().clamp(0.0, 1.0);
         }
 
-        // Live 32-band logarithmic FFT spectrum analyzer (80 Hz -> 16 kHz)
-        let spectrum = self.spectrum.analyze(frame);
+        // Live 32-band logarithmic FFT spectrum analyzer (skipped in pure bypass to save CPU)
+        let spectrum = if cfg.master_bypass {
+            [0.0; SPECTRUM_BARS]
+        } else {
+            self.spectrum.analyze(frame)
+        };
 
         let frame_budget_us = (FRAME_SIZE_SAMPLES as f32 / self.sample_rate) * 1_000_000.0;
         let elapsed_us = start.elapsed().as_secs_f32() * 1_000_000.0;
@@ -348,15 +352,27 @@ mod tests {
     fn fft_spectrum_detects_active_tone() {
         let mut chain = SignalChain::new(TARGET_SAMPLE_RATE);
         let cfg = DspConfig {
-            master_bypass: true,
+            master_bypass: false,
+            denoise_enabled: false,
+            expander_enabled: false,
+            gate_enabled: false,
+            deesser_enabled: false,
+            eq_enabled: false,
+            comp_enabled: false,
+            limiter_enabled: false,
             ..DspConfig::default()
         };
         let params = AtomicParams::from_config(&cfg);
         let mut frame = [0.0_f32; FRAME_SIZE_SAMPLES];
-        for (i, s) in frame.iter_mut().enumerate() {
-            *s = 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
+        let mut tele = TelemetrySnapshot::default();
+        let mut phase = 0usize;
+        for _ in 0..6 {
+            for s in frame.iter_mut() {
+                *s = 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * phase as f32 / 48_000.0).sin();
+                phase += 1;
+            }
+            tele = chain.process_frame(&mut frame, &params);
         }
-        let tele = chain.process_frame(&mut frame, &params);
         let max_bin = tele.spectrum.iter().copied().fold(0.0_f32, f32::max);
         assert!(max_bin > 0.3, "Expected strong FFT peak, got {max_bin}");
     }

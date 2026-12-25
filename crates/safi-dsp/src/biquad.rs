@@ -44,6 +44,23 @@ impl Biquad {
         y
     }
 
+    /// 2nd-order Butterworth low-pass filter.
+    pub fn set_lowpass(&mut self, sample_rate: f32, cutoff_hz: f32, q: f32) {
+        let fc = cutoff_hz.clamp(10.0, sample_rate * 0.45);
+        let w0 = 2.0 * PI * fc / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q.max(0.1));
+
+        let b0 = (1.0 - cos_w0) * 0.5;
+        let b1 = 1.0 - cos_w0;
+        let b2 = (1.0 - cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        self.assign_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
     /// 2nd-order Butterworth high-pass filter.
     pub fn set_highpass(&mut self, sample_rate: f32, cutoff_hz: f32, q: f32) {
         let fc = cutoff_hz.clamp(10.0, sample_rate * 0.45);
