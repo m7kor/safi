@@ -41,6 +41,11 @@ pub struct SignalChain {
     prev_eq_enabled: bool,
     prev_comp_enabled: bool,
     prev_limiter_enabled: bool,
+    // HushMic-inspired Adaptive CPU Ladder: steps down Ultra -> Standard under sustained load.
+    cpu_ema_pct: f32,
+    high_cpu_streak: u16,
+    low_cpu_streak: u16,
+    ultra_throttled: bool,
 }
 
 impl SignalChain {
@@ -71,7 +76,17 @@ impl SignalChain {
             prev_eq_enabled: false,
             prev_comp_enabled: false,
             prev_limiter_enabled: false,
+            cpu_ema_pct: 0.0,
+            high_cpu_streak: 0,
+            low_cpu_streak: 0,
+            ultra_throttled: false,
         }
+    }
+
+    /// Returns `true` when the adaptive CPU ladder temporarily stepped Ultra (2x) down to Standard (1x).
+    #[inline]
+    pub fn is_ultra_throttled(&self) -> bool {
+        self.ultra_throttled
     }
 
     #[inline]
@@ -166,11 +181,12 @@ impl SignalChain {
                     self.denoiser.reset_rt();
                 }
                 let (_, pre_rms_db) = measure_block(frame);
+                let effective_ultra = cfg.denoise_ultra && !self.ultra_throttled;
                 self.denoiser.process_frame(
                     frame,
                     cfg.denoise_strength,
                     cfg.denoise_vad_threshold,
-                    cfg.denoise_ultra,
+                    effective_ultra,
                 );
                 let (_, post_rms_db) = measure_block(frame);
                 denoise_reduction_db = (post_rms_db - pre_rms_db).min(0.0);
@@ -308,6 +324,36 @@ impl SignalChain {
         let frame_budget_us = (FRAME_SIZE_SAMPLES as f32 / self.sample_rate) * 1_000_000.0;
         let elapsed_us = start.elapsed().as_secs_f32() * 1_000_000.0;
         let cpu_load_pct = (elapsed_us / frame_budget_us * 100.0).max(0.0);
+
+        // Adaptive CPU ladder with hysteresis: step down Ultra -> Standard if load > 75% for 5 frames;
+        // recover back to Ultra when EMA load < 45% for 20 consecutive frames.
+        self.cpu_ema_pct = self.cpu_ema_pct * 0.8 + cpu_load_pct * 0.2;
+        if cfg.denoise_enabled && cfg.denoise_ultra && !cfg.master_bypass {
+            if !self.ultra_throttled {
+                if self.cpu_ema_pct > 75.0 {
+                    self.high_cpu_streak = self.high_cpu_streak.saturating_add(1);
+                    if self.high_cpu_streak >= 5 {
+                        self.ultra_throttled = true;
+                        self.high_cpu_streak = 0;
+                        self.low_cpu_streak = 0;
+                    }
+                } else {
+                    self.high_cpu_streak = 0;
+                }
+            } else if self.cpu_ema_pct < 45.0 {
+                self.low_cpu_streak = self.low_cpu_streak.saturating_add(1);
+                if self.low_cpu_streak >= 20 {
+                    self.ultra_throttled = false;
+                    self.low_cpu_streak = 0;
+                }
+            } else {
+                self.low_cpu_streak = 0;
+            }
+        } else {
+            self.ultra_throttled = false;
+            self.high_cpu_streak = 0;
+            self.low_cpu_streak = 0;
+        }
 
         TelemetrySnapshot {
             input_peak_db,
