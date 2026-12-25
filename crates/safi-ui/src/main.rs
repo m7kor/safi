@@ -1,5 +1,8 @@
+mod doctor;
 mod theme;
 mod tray;
+
+use doctor::{is_apo_registered, run_doctor};
 
 use gpui::{
     div, prelude::*, px, relative, size, App, Bounds, Context, ElementId, FontWeight, QuitMode,
@@ -57,25 +60,6 @@ struct SafiApp {
     notice: StatusNotice,
     show_notice: bool,
     apo_installed: bool,
-}
-
-/// Real check against the official Windows AudioEngine APO registration key.
-fn is_apo_registered() -> bool {
-    #[cfg(windows)]
-    {
-        std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKLM\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{8B7E4E5A-9C12-4A4E-B71D-5AF1A0D10001}",
-            ])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
 }
 
 impl SafiApp {
@@ -2800,82 +2784,6 @@ impl Render for SafiApp {
                     ),
             )
     }
-}
-
-fn run_doctor() {
-    let (settings, warnings) = AppSettings::load_with_warnings();
-    let inv = enumerate_devices();
-    let cfg_path = AppSettings::settings_path();
-    let cfg = &settings.dsp_config;
-
-    println!(
-        "SAFI v{} — System Diagnostic Report (--doctor)",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!("Config path   : {}", cfg_path.display());
-    println!("Schema version: {}", settings.schema_version);
-    println!("Latency mode  : {:?}", settings.latency_mode);
-    println!(
-        "DSP flags     : bypass={} muted={} denoise={} (model={} ultra={} str={:.0}% vad={:.0}%) exp={} deess={} eq={} comp={} lim={}",
-        cfg.master_bypass,
-        cfg.muted,
-        cfg.denoise_enabled,
-        cfg.denoiser_model.short_label(),
-        cfg.denoise_ultra,
-        cfg.denoise_strength * 100.0,
-        cfg.denoise_vad_threshold * 100.0,
-        cfg.expander_enabled,
-        cfg.deesser_enabled,
-        cfg.eq_enabled,
-        cfg.comp_enabled,
-        cfg.limiter_enabled,
-    );
-    println!("AI models dir : {}", DenoiserModel::models_dir().display());
-    for (model, status) in safi_dsp::dpdfnet::model_inventory() {
-        println!("  - {:<10}: {}", model.short_label(), status.short_text());
-    }
-    if !warnings.is_empty() {
-        println!("Warnings      :");
-        for w in warnings {
-            println!("  - {w}");
-        }
-    }
-    println!("Selected input : {:?}", settings.selected_input);
-    println!("Selected output: {:?}", settings.selected_output);
-    println!("Input devices  ({}):", inv.inputs.len());
-    for d in &inv.inputs {
-        let def = if d.is_default { " [default]" } else { "" };
-        println!(
-            "  - {}{def} ({} Hz, {} ch)",
-            d.name, d.sample_rate, d.channels
-        );
-    }
-    println!("Output devices ({}):", inv.outputs.len());
-    for d in &inv.outputs {
-        let def = if d.is_default { " [default]" } else { "" };
-        println!(
-            "  - {}{def} ({} Hz, {} ch)",
-            d.name, d.sample_rate, d.channels
-        );
-    }
-    let dll_rel = std::path::PathBuf::from("target/release/safi_apo.dll");
-    println!(
-        "Local APO DLL : {} ({})",
-        dll_rel.display(),
-        if dll_rel.exists() {
-            "found"
-        } else {
-            "not found in cwd"
-        }
-    );
-    println!(
-        "APO Registered: {}",
-        if is_apo_registered() {
-            "yes (AudioEngine)"
-        } else {
-            "no"
-        }
-    );
 }
 
 fn main() {
