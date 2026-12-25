@@ -135,12 +135,39 @@ pub fn resample_buffer(input: &[f32], input_rate: u32, output_rate: u32) -> Vec<
     for &s in input {
         rs.process_sample(s, |y| out.push(y));
     }
+    // Flush the FIR group-delay tail so the end of short files/impulses is not truncated,
+    // then trim to the exact expected output length.
+    rs.flush(|y| out.push(y));
+    out.truncate(expected);
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_emits_fir_tail_for_late_impulse() {
+        let mut input = vec![0.0_f32; 256];
+        input[250] = 1.0; // Impulse near the very end of the buffer
+        let mut rs = StreamingResampler::new(48_000, 44_100);
+        let mut without_flush = Vec::new();
+        for &s in &input {
+            rs.process_sample(s, |y| without_flush.push(y));
+        }
+        let mut with_flush = without_flush.clone();
+        rs.flush(|y| with_flush.push(y));
+        assert!(with_flush.len() > without_flush.len());
+        let tail_peak = with_flush[without_flush.len()..]
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            tail_peak > 0.05,
+            "Expected FIR tail energy after flush, got {tail_peak}"
+        );
+    }
 
     #[test]
     fn resamples_44100_to_48000_exact_length() {

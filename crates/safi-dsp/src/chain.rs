@@ -46,6 +46,7 @@ pub struct SignalChain {
     high_cpu_streak: u16,
     low_cpu_streak: u16,
     ultra_throttled: bool,
+    adaptive_cpu_enabled: bool,
 }
 
 impl SignalChain {
@@ -80,6 +81,19 @@ impl SignalChain {
             high_cpu_streak: 0,
             low_cpu_streak: 0,
             ultra_throttled: false,
+            adaptive_cpu_enabled: true,
+        }
+    }
+
+    /// Enable or disable automatic Ultra -> Standard adaptive CPU throttling
+    /// (useful for disabling throttling during fixed-mode benchmarks).
+    #[inline]
+    pub fn set_adaptive_cpu_enabled(&mut self, enabled: bool) {
+        self.adaptive_cpu_enabled = enabled;
+        if !enabled {
+            self.ultra_throttled = false;
+            self.high_cpu_streak = 0;
+            self.low_cpu_streak = 0;
         }
     }
 
@@ -328,7 +342,11 @@ impl SignalChain {
         // Adaptive CPU ladder with hysteresis: step down Ultra -> Standard if load > 75% for 5 frames;
         // recover back to Ultra when EMA load < 45% for 20 consecutive frames.
         self.cpu_ema_pct = self.cpu_ema_pct * 0.8 + cpu_load_pct * 0.2;
-        if cfg.denoise_enabled && cfg.denoise_ultra && !cfg.master_bypass {
+        if self.adaptive_cpu_enabled
+            && cfg.denoise_enabled
+            && cfg.denoise_ultra
+            && !cfg.master_bypass
+        {
             if !self.ultra_throttled {
                 if self.cpu_ema_pct > 75.0 {
                     self.high_cpu_streak = self.high_cpu_streak.saturating_add(1);
