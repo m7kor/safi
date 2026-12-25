@@ -49,7 +49,9 @@ impl DownwardExpander {
         } else {
             (threshold_db - self.env_db).max(0.0)
         };
-        let atten_db = -(below_db * (1.0 - 1.0 / r)).clamp(0.0, 24.0);
+        // Standard downward expansion R:1: every 1 dB below threshold becomes R dB below,
+        // so gain reduction is (R - 1) * (threshold - input), capped at -24 dB.
+        let atten_db = -(below_db * (r - 1.0)).clamp(0.0, 24.0);
         let target_gain = db_to_linear(atten_db);
 
         let g_coeff = if target_gain > self.gain {
@@ -90,5 +92,31 @@ mod tests {
             quiet_out = exp.process(0.001, -36.0, 3.0); // -60 dBFS
         }
         assert!(quiet_out < 0.0004, "Low noise not reduced: {quiet_out}");
+    }
+
+    #[test]
+    fn higher_ratio_applies_more_downward_expansion() {
+        let sr = 48_000.0;
+        let level = db_to_linear(-46.0); // 6 dB below -40 dBFS threshold
+        let run = |ratio: f32| {
+            let mut exp = DownwardExpander::new(sr);
+            let mut out = 0.0_f32;
+            for _ in 0..96_000 {
+                out = exp.process(level, -40.0, ratio);
+            }
+            linear_to_db(out / level)
+        };
+        let gr_2 = run(2.0); // ~ -6 dB
+        let gr_3 = run(3.0); // ~ -12 dB
+        let gr_4 = run(4.0); // ~ -18 dB
+        assert!((gr_2 + 6.0).abs() < 0.5, "2:1 expected ~-6 dB, got {gr_2}");
+        assert!(
+            (gr_3 + 12.0).abs() < 0.5,
+            "3:1 expected ~-12 dB, got {gr_3}"
+        );
+        assert!(
+            (gr_4 + 18.0).abs() < 0.5,
+            "4:1 expected ~-18 dB, got {gr_4}"
+        );
     }
 }

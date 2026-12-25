@@ -108,8 +108,11 @@ pub unsafe fn is_supported_mono_f32_48k_ptr(fmt_ptr: *const WaveFormatEx) -> boo
             }
             let ext = *(fmt_ptr as *const WaveFormatExtensible);
             let valid_bits = ext.w_valid_bits_per_sample;
+            let ch_mask = ext.dw_channel_mask;
             let sub = ext.sub_format;
-            valid_bits == 32 && sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+            // For mono (1 channel), channel mask must be 0 (unspecified) or SPEAKER_FRONT_CENTER (0x4).
+            let valid_mask = ch_mask == 0 || ch_mask == 0x4;
+            valid_bits == 32 && valid_mask && sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
         }
         _ => false,
     }
@@ -545,11 +548,13 @@ unsafe extern "system" fn rt_process(
     }
 
     let o = SafiApoComObject::from_rt(t);
-    let dst = std::slice::from_raw_parts_mut(out_ref.p_buffer, frames);
+    let in_ptr = in_ref.p_buffer;
+    let out_ptr = out_ref.p_buffer;
 
     // Explicitly respect BUFFER_SILENT and null input buffer pointers per Microsoft APO contract.
-    let is_silent = (in_ref.u32_buffer_flags & BUFFER_SILENT) != 0 || in_ref.p_buffer.is_null();
+    let is_silent = (in_ref.u32_buffer_flags & BUFFER_SILENT) != 0 || in_ptr.is_null();
     if is_silent {
+        let dst = std::slice::from_raw_parts_mut(out_ptr, frames);
         for d in dst.iter_mut() {
             let out_sample = o.out_buf[o.pos];
             o.in_buf[o.pos] = 0.0;
@@ -570,19 +575,56 @@ unsafe extern "system" fn rt_process(
         return;
     }
 
-    let src = std::slice::from_raw_parts(in_ref.p_buffer, frames);
+    // Strict Rust aliasing safety: never create overlapping `&[f32]` and `&mut [f32]` slices
+    // when Windows passes identical pointers under APO_FLAG_INPLACE.
+    let in_addr = in_ptr as usize;
+    let out_addr = out_ptr as usize;
+    let byte_len = frames.saturating_mul(std::mem::size_of::<f32>());
 
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        // Double-buffered 480-sample FIFO: emit previous processed sample while collecting next frame.
-        let out_sample = o.out_buf[o.pos];
-        o.in_buf[o.pos] = if s.is_finite() { s } else { 0.0 };
-        o.pos += 1;
-        if o.pos == FRAME_SIZE_SAMPLES {
-            o.out_buf.copy_from_slice(&o.in_buf);
-            let _ = o.chain.process_frame(&mut o.out_buf, &o.params);
-            o.pos = 0;
+    if in_ptr == out_ptr {
+        let buf = std::slice::from_raw_parts_mut(out_ptr, frames);
+        for s in buf.iter_mut() {
+            let sample = *s;
+            let out_sample = o.out_buf[o.pos];
+            o.in_buf[o.pos] = if sample.is_finite() { sample } else { 0.0 };
+            o.pos += 1;
+            if o.pos == FRAME_SIZE_SAMPLES {
+                o.out_buf.copy_from_slice(&o.in_buf);
+                let _ = o.chain.process_frame(&mut o.out_buf, &o.params);
+                o.pos = 0;
+            }
+            *s = out_sample;
         }
-        *d = out_sample;
+    } else if in_addr.saturating_add(byte_len) <= out_addr
+        || out_addr.saturating_add(byte_len) <= in_addr
+    {
+        let src = std::slice::from_raw_parts(in_ptr, frames);
+        let dst = std::slice::from_raw_parts_mut(out_ptr, frames);
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            let out_sample = o.out_buf[o.pos];
+            o.in_buf[o.pos] = if s.is_finite() { s } else { 0.0 };
+            o.pos += 1;
+            if o.pos == FRAME_SIZE_SAMPLES {
+                o.out_buf.copy_from_slice(&o.in_buf);
+                let _ = o.chain.process_frame(&mut o.out_buf, &o.params);
+                o.pos = 0;
+            }
+            *d = out_sample;
+        }
+    } else {
+        // Fallback for partially overlapping buffers: sample-by-sample copy via raw pointers.
+        for i in 0..frames {
+            let s = ptr::read(in_ptr.add(i));
+            let out_sample = o.out_buf[o.pos];
+            o.in_buf[o.pos] = if s.is_finite() { s } else { 0.0 };
+            o.pos += 1;
+            if o.pos == FRAME_SIZE_SAMPLES {
+                o.out_buf.copy_from_slice(&o.in_buf);
+                let _ = o.chain.process_frame(&mut o.out_buf, &o.params);
+                o.pos = 0;
+            }
+            ptr::write(out_ptr.add(i), out_sample);
+        }
     }
 
     out_ref.u32_valid_frame_count = in_ref.u32_valid_frame_count;

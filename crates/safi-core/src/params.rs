@@ -333,10 +333,12 @@ impl AtomicParams {
         self.version.fetch_add(1, Ordering::Release);
     }
 
-    /// Read a coherent snapshot via a true seqlock loop with an acquire fence.
-    /// Wait-free in practice because writers serialize briefly and never block readers.
+    /// Read a coherent snapshot via a bounded seqlock loop with an acquire fence.
+    /// Bounded to `MAX_RETRIES` so the real-time audio thread can never spin indefinitely
+    /// even if a non-RT writer thread is preempted mid-update.
     pub fn snapshot(&self) -> DspConfig {
-        loop {
+        const MAX_RETRIES: usize = 1024;
+        for _ in 0..MAX_RETRIES {
             let v1 = self.version.load(Ordering::Acquire);
             if v1 & 1 != 0 {
                 std::hint::spin_loop();
@@ -350,6 +352,8 @@ impl AtomicParams {
             }
             std::hint::spin_loop();
         }
+        // Extreme contention fallback: return a sanitized configuration without blocking.
+        self.read_raw().validate_and_normalize()
     }
 
     #[inline]

@@ -265,11 +265,15 @@ impl AudioEngine {
                         d.description()
                             .map(|desc| desc.name() == target)
                             .unwrap_or(false)
-                    }),
-                None => host.default_output_device(),
+                    })
+                    .ok_or_else(|| EngineError::DeviceNotFound(target.to_string()))?,
+                None => host
+                    .default_output_device()
+                    .ok_or_else(|| EngineError::DeviceNotFound("Default Output".into()))?,
             };
 
-            if let Some(dev) = out_device {
+            {
+                let dev = out_device;
                 active_out_name = dev.description().ok().map(|d| d.name().to_string());
                 let out_cfg = dev
                     .default_output_config()
@@ -344,6 +348,38 @@ impl AudioEngine {
                         )
                         .map_err(|e| EngineError::StreamError(e.to_string()))?
                     }
+                    SampleFormat::I32 => {
+                        let mut out_rs = StreamingResampler::new(TARGET_SAMPLE_RATE, out_sr);
+                        let mut pending: Vec<f32> = Vec::with_capacity(16);
+                        dev.build_output_stream(
+                            out_config,
+                            move |data: &mut [i32], _| {
+                                for frame in data.chunks_mut(out_channels.max(1)) {
+                                    while pending.is_empty() {
+                                        let sample = match out_cons.try_pop() {
+                                            Some(s) => s,
+                                            None => {
+                                                underruns.fetch_add(1, Ordering::Relaxed);
+                                                0.0
+                                            }
+                                        };
+                                        out_rs.process_sample(sample, |y| pending.push(y));
+                                        if out_cons.is_empty() && pending.is_empty() {
+                                            pending.push(0.0);
+                                        }
+                                    }
+                                    let out_s = pending.remove(0);
+                                    let s32 = (out_s.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
+                                    for ch in frame.iter_mut() {
+                                        *ch = s32;
+                                    }
+                                }
+                            },
+                            |err| tracing::error!("Output stream error: {err}"),
+                            None,
+                        )
+                        .map_err(|e| EngineError::StreamError(e.to_string()))?
+                    }
                     other => {
                         return Err(EngineError::StreamError(format!(
                             "Unsupported output sample format: {other:?}"
@@ -351,8 +387,6 @@ impl AudioEngine {
                     }
                 };
                 Some(stream)
-            } else {
-                None
             }
         } else {
             None
@@ -517,6 +551,31 @@ impl AudioEngine {
                             } else {
                                 r.set_playing(false, wet);
                                 0.0 as i16
+                            };
+                            for ch in frame.iter_mut() {
+                                *ch = val;
+                            }
+                        }
+                    },
+                    |err| tracing::error!("Playback error: {err}"),
+                    None,
+                )
+                .map_err(|e| EngineError::StreamError(e.to_string()))?
+            }
+            SampleFormat::I32 => {
+                let c = Arc::clone(&cursor);
+                let s = Arc::clone(&samples);
+                let r = Arc::clone(&rec);
+                dev.build_output_stream(
+                    out_config,
+                    move |data: &mut [i32], _| {
+                        for frame in data.chunks_mut(out_channels.max(1)) {
+                            let idx = c.fetch_add(1, Ordering::Relaxed);
+                            let val = if idx < s.len() {
+                                (s[idx].clamp(-1.0, 1.0) * i32::MAX as f32) as i32
+                            } else {
+                                r.set_playing(false, wet);
+                                0_i32
                             };
                             for ch in frame.iter_mut() {
                                 *ch = val;

@@ -1,38 +1,70 @@
-/// Pure Rust streaming resampler with optional anti-aliasing 1-pole low-pass pre-filter
-/// when downsampling (`input_rate > output_rate`). Zero heap allocations per sample.
+use std::f64::consts::PI;
+
+const TAPS: usize = 16;
+const HALF_TAPS: usize = TAPS / 2;
+const PHASES: usize = 64;
+
+/// Pure Rust Blackman-windowed Sinc Polyphase FIR streaming resampler.
+///
+/// - Zero heap allocations per sample in `process_sample`.
+/// - True linear-phase anti-aliasing low-pass built into the sinc kernel when downsampling.
+/// - Handles arbitrary rate ratios (`44.1 kHz <-> 48 kHz`, `96 kHz -> 48 kHz`, etc.).
 pub struct StreamingResampler {
     ratio: f64, // input_sr / output_sr
     frac_pos: f64,
-    prev_sample: f32,
-    has_prev: bool,
-    lp_alpha: f32,
-    lp_state: f32,
-    downsample: bool,
+    ring: [f32; TAPS],
+    write_pos: usize,
+    coeffs: Box<[[f32; TAPS]; PHASES]>,
+    primed: usize,
 }
 
 impl StreamingResampler {
     pub fn new(input_rate: u32, output_rate: u32) -> Self {
         let in_sr = input_rate.max(1) as f64;
         let out_sr = output_rate.max(1) as f64;
-        let downsample = input_rate > output_rate;
-        let lp_alpha = if downsample {
-            // Simple anti-aliasing RC low-pass around 0.45 * output_nyquist
-            let cutoff = (output_rate as f64) * 0.42;
-            let dt = 1.0 / in_sr;
-            let rc = 1.0 / (2.0 * std::f64::consts::PI * cutoff);
-            (dt / (rc + dt)) as f32
-        } else {
-            1.0
-        };
+        let ratio = in_sr / out_sr;
+
+        // Cutoff strictly below the lower Nyquist frequency (0.42 * min(in_sr, out_sr) = 0.84 * Nyquist).
+        let min_sr = in_sr.min(out_sr);
+        let cutoff_norm = (0.42 * min_sr) / in_sr; // cycles per input sample, in (0, 0.42]
+
+        let mut coeffs = Box::new([[0.0_f32; TAPS]; PHASES]);
+        for (p, row) in coeffs.iter_mut().enumerate() {
+            let frac = p as f64 / PHASES as f64;
+            let mut sum = 0.0_f64;
+            for (k, slot) in row.iter_mut().enumerate() {
+                // Distance from fractional center in input-sample units
+                let x = (k as f64) - (HALF_TAPS as f64 - 1.0) - frac;
+                let sinc = if x.abs() < 1e-9 {
+                    2.0 * cutoff_norm
+                } else {
+                    let arg = 2.0 * PI * cutoff_norm * x;
+                    arg.sin() / (PI * x)
+                };
+                // Blackman window over [-HALF_TAPS, HALF_TAPS]
+                let n = (k as f64) - frac;
+                let w_pos = (n / (TAPS as f64 - 1.0)).clamp(0.0, 1.0);
+                let window =
+                    0.42 - 0.5 * (2.0 * PI * w_pos).cos() + 0.08 * (4.0 * PI * w_pos).cos();
+                let val = sinc * window;
+                *slot = val as f32;
+                sum += val;
+            }
+            if sum.abs() > 1e-9 {
+                let inv = (1.0 / sum) as f32;
+                for slot in row.iter_mut() {
+                    *slot *= inv;
+                }
+            }
+        }
 
         Self {
-            ratio: in_sr / out_sr,
+            ratio,
             frac_pos: 0.0,
-            prev_sample: 0.0,
-            has_prev: false,
-            lp_alpha,
-            lp_state: 0.0,
-            downsample,
+            ring: [0.0; TAPS],
+            write_pos: 0,
+            coeffs,
+            primed: 0,
         }
     }
 
@@ -43,41 +75,40 @@ impl StreamingResampler {
 
     pub fn reset(&mut self) {
         self.frac_pos = 0.0;
-        self.prev_sample = 0.0;
-        self.has_prev = false;
-        self.lp_state = 0.0;
+        self.ring = [0.0; TAPS];
+        self.write_pos = 0;
+        self.primed = 0;
     }
 
     /// Push a single input sample and invoke `emit` with 0, 1, or more resampled output samples.
-    /// Does NOT double-emit the first sample.
     #[inline]
     pub fn process_sample(&mut self, sample: f32, mut emit: impl FnMut(f32)) {
         if self.is_passthrough() {
             emit(sample);
             return;
         }
-        let filtered = if self.downsample {
-            self.lp_state += self.lp_alpha * (sample - self.lp_state);
-            self.lp_state
-        } else {
-            sample
-        };
-
-        if !self.has_prev {
-            self.prev_sample = filtered;
-            self.has_prev = true;
-            // Start fractional position at 0.0; interpolation begins on the second sample.
-            return;
-        }
+        let safe = if sample.is_finite() { sample } else { 0.0 };
+        self.ring[self.write_pos] = safe;
+        self.write_pos = (self.write_pos + 1) % TAPS;
+        self.primed = self.primed.saturating_add(1);
 
         while self.frac_pos < 1.0 {
-            let t = self.frac_pos as f32;
-            let interp = self.prev_sample + (filtered - self.prev_sample) * t;
-            emit(interp);
+            let phase_idx = ((self.frac_pos * PHASES as f64).round() as usize).min(PHASES - 1);
+            let taps = &self.coeffs[phase_idx];
+            let mut acc = 0.0_f32;
+            // Oldest sample is at write_pos, newest at (write_pos + TAPS - 1) % TAPS.
+            let mut ridx = self.write_pos;
+            for &coeff in taps.iter() {
+                acc += self.ring[ridx] * coeff;
+                ridx += 1;
+                if ridx == TAPS {
+                    ridx = 0;
+                }
+            }
+            emit(acc);
             self.frac_pos += self.ratio;
         }
         self.frac_pos -= 1.0;
-        self.prev_sample = filtered;
     }
 }
 
@@ -125,5 +156,42 @@ mod tests {
         let output = resample_buffer(&input, 48_000, 44_100);
         let diff = (output.len() as isize - 44_100).abs();
         assert!(diff <= 2, "Unexpected output length: {}", output.len());
+    }
+
+    #[test]
+    fn downsampling_attenuates_ultrasonic_aliasing_tone() {
+        // 30 kHz sine at 96 kHz is above the 24 kHz output Nyquist of 48 kHz.
+        let n = 4800;
+        let input: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * 30_000.0 * i as f32 / 96_000.0).sin())
+            .collect();
+        let output = resample_buffer(&input, 96_000, 48_000);
+        // Skip filter startup transient (first 64 samples)
+        let peak_out = output[64..]
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            peak_out < 0.08,
+            "Ultrasonic 30 kHz tone aliased too strongly! peak_out = {peak_out}"
+        );
+    }
+
+    #[test]
+    fn passband_1khz_tone_is_preserved() {
+        let input: Vec<f32> = (0..4800)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 1_000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let output = resample_buffer(&input, 48_000, 44_100);
+        let peak_out = output[64..]
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            peak_out > 0.45 && peak_out < 0.55,
+            "Passband 1 kHz tone distorted: peak_out = {peak_out}"
+        );
     }
 }

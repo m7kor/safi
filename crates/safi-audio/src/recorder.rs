@@ -1,6 +1,6 @@
 use safi_core::TARGET_SAMPLE_RATE;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const MAX_TEST_SECONDS: usize = 15;
@@ -14,6 +14,7 @@ pub struct RecorderStatus {
     pub progress_0_1: f32,
     pub has_recording: bool,
     pub playing_wet: bool,
+    pub dropped_frames: u64,
 }
 
 /// Captures synchronized **RAW (Dry)** and **PROCESSED (Wet)** microphone takes
@@ -25,6 +26,7 @@ pub struct MicTestRecorder {
     playing_wet: AtomicBool,
     sample_rate: AtomicU32,
     recorded_len: AtomicU32,
+    dropped_frames: AtomicU64,
     buffers: Mutex<TestBuffers>,
 }
 
@@ -49,6 +51,7 @@ impl MicTestRecorder {
             playing_wet: AtomicBool::new(true),
             sample_rate: AtomicU32::new(sr),
             recorded_len: AtomicU32::new(0),
+            dropped_frames: AtomicU64::new(0),
             buffers: Mutex::new(TestBuffers {
                 dry: Vec::with_capacity(cap),
                 wet: Vec::with_capacity(cap),
@@ -76,6 +79,7 @@ impl MicTestRecorder {
                 b.dry.clear();
                 b.wet.clear();
                 self.recorded_len.store(0, Ordering::Release);
+                self.dropped_frames.store(0, Ordering::Release);
                 self.recording.store(true, Ordering::Release);
                 true
             }
@@ -124,7 +128,13 @@ impl MicTestRecorder {
             if b.dry.len() >= max_len {
                 self.recording.store(false, Ordering::Release);
             }
+        } else {
+            self.dropped_frames.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
     }
 
     pub fn clone_take(&self, wet: bool) -> (Vec<f32>, u32) {
@@ -152,6 +162,7 @@ impl MicTestRecorder {
             progress_0_1: (len as f32 / max_len as f32).clamp(0.0, 1.0),
             has_recording: len > 0,
             playing_wet: self.playing_wet.load(Ordering::Relaxed),
+            dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
         }
     }
 

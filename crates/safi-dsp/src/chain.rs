@@ -30,6 +30,16 @@ pub struct SignalChain {
     comp: CompressorLimiter,
     limiter: LookAheadLimiter,
     spectrum: SpectrumAnalyzer,
+    // Track previous enable states so re-enabling a module never replays stale buffers/envelopes.
+    prev_master_bypass: bool,
+    prev_hpf_enabled: bool,
+    prev_denoise_enabled: bool,
+    prev_expander_enabled: bool,
+    prev_gate_enabled: bool,
+    prev_deesser_enabled: bool,
+    prev_eq_enabled: bool,
+    prev_comp_enabled: bool,
+    prev_limiter_enabled: bool,
 }
 
 impl SignalChain {
@@ -50,6 +60,15 @@ impl SignalChain {
             comp: CompressorLimiter::new(sr),
             limiter: LookAheadLimiter::new(sr),
             spectrum: SpectrumAnalyzer::new(sample_rate),
+            prev_master_bypass: false,
+            prev_hpf_enabled: false,
+            prev_denoise_enabled: false,
+            prev_expander_enabled: false,
+            prev_gate_enabled: false,
+            prev_deesser_enabled: false,
+            prev_eq_enabled: false,
+            prev_comp_enabled: false,
+            prev_limiter_enabled: false,
         }
     }
 
@@ -101,7 +120,14 @@ impl SignalChain {
         let mut denoise_reduction_db = 0.0_f32;
         let mut clipping = false;
 
-        if !cfg.master_bypass {
+        if cfg.master_bypass {
+            self.prev_master_bypass = true;
+        } else {
+            if self.prev_master_bypass {
+                self.reset();
+                self.prev_master_bypass = false;
+            }
+
             // 1. DC Offset Removal + Smoothed Input Gain
             let target_in = db_to_linear(cfg.input_gain_db);
             let in_step = (target_in - self.smoothed_in_gain) / FRAME_SIZE_SAMPLES as f32;
@@ -112,14 +138,21 @@ impl SignalChain {
 
             // 2. High-pass filter
             if cfg.hpf_enabled {
+                if !self.prev_hpf_enabled {
+                    self.hpf.reset();
+                }
                 self.hpf.update_cutoff(cfg.hpf_cutoff_hz);
                 for s in frame.iter_mut() {
                     *s = self.hpf.process(*s);
                 }
             }
+            self.prev_hpf_enabled = cfg.hpf_enabled;
 
             // 3. AI Noise Suppressor (nnnoiseless — 1x Standard or 2x Ultra + VAD threshold)
             if cfg.denoise_enabled {
+                if !self.prev_denoise_enabled {
+                    self.denoiser.reset();
+                }
                 let (_, pre_rms_db) = measure_block(frame);
                 self.denoiser.process_frame(
                     frame,
@@ -130,18 +163,26 @@ impl SignalChain {
                 let (_, post_rms_db) = measure_block(frame);
                 denoise_reduction_db = (post_rms_db - pre_rms_db).min(0.0);
             }
+            self.prev_denoise_enabled = cfg.denoise_enabled;
 
             // 4. EasyEffects-inspired Soft Downward Expander
             if cfg.expander_enabled {
+                if !self.prev_expander_enabled {
+                    self.expander.reset();
+                }
                 for s in frame.iter_mut() {
                     *s = self
                         .expander
                         .process(*s, cfg.expander_threshold_db, cfg.expander_ratio);
                 }
             }
+            self.prev_expander_enabled = cfg.expander_enabled;
 
             // 5. Optional Hard Noise Gate
             if cfg.gate_enabled {
+                if !self.prev_gate_enabled {
+                    self.gate.reset();
+                }
                 for s in frame.iter_mut() {
                     *s = self.gate.process(
                         *s,
@@ -151,18 +192,26 @@ impl SignalChain {
                     );
                 }
             }
+            self.prev_gate_enabled = cfg.gate_enabled;
 
             // 6. EasyEffects-inspired Split-Band De-esser
             if cfg.deesser_enabled {
+                if !self.prev_deesser_enabled {
+                    self.deesser.reset();
+                }
                 for s in frame.iter_mut() {
                     *s = self
                         .deesser
                         .process(*s, cfg.deesser_threshold_db, cfg.deesser_amount);
                 }
             }
+            self.prev_deesser_enabled = cfg.deesser_enabled;
 
             // 7. 4-Band Voice EQ
             if cfg.eq_enabled {
+                if !self.prev_eq_enabled {
+                    self.eq.reset();
+                }
                 self.eq.update(
                     cfg.eq_low_db,
                     cfg.eq_mud_db,
@@ -173,9 +222,13 @@ impl SignalChain {
                     *s = self.eq.process(*s);
                 }
             }
+            self.prev_eq_enabled = cfg.eq_enabled;
 
             // 8. Broadcast Compressor
             if cfg.comp_enabled {
+                if !self.prev_comp_enabled {
+                    self.comp.reset();
+                }
                 for s in frame.iter_mut() {
                     *s = self.comp.process(
                         *s,
@@ -185,10 +238,17 @@ impl SignalChain {
                     );
                 }
             }
+            self.prev_comp_enabled = cfg.comp_enabled;
 
-            // 9. Smoothed Output Gain + TRUE Look-Ahead Brickwall Limiter (5 ms)
+            // 9. Smoothed Output Gain + Look-Ahead Brickwall Limiter (5 ms)
+            if cfg.limiter_enabled && !self.prev_limiter_enabled {
+                self.limiter.reset();
+            }
+            self.prev_limiter_enabled = cfg.limiter_enabled;
+
             let target_out = db_to_linear(cfg.output_gain_db);
             let out_step = (target_out - self.smoothed_out_gain) / FRAME_SIZE_SAMPLES as f32;
+            let limiter_ceiling = db_to_linear(cfg.limiter_ceiling_db.clamp(-6.0, -0.1));
             for s in frame.iter_mut() {
                 self.smoothed_out_gain += out_step;
                 let mut v = *s * self.smoothed_out_gain;
@@ -196,7 +256,8 @@ impl SignalChain {
                     v = 0.0;
                 }
                 if cfg.limiter_enabled {
-                    let (limited, hit) = self.limiter.process(v, cfg.limiter_ceiling_db);
+                    let (limited, hit) =
+                        self.limiter.process_with_ceiling_linear(v, limiter_ceiling);
                     if hit {
                         clipping = true;
                     }
@@ -402,5 +463,52 @@ mod tests {
         frame[20] = f32::INFINITY;
         let _ = chain.process_frame(&mut frame, &params);
         assert!(frame.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn reenabling_limiter_does_not_replay_stale_delay_buffer() {
+        let mut chain = SignalChain::new(TARGET_SAMPLE_RATE);
+        let on_cfg = DspConfig {
+            denoise_enabled: false,
+            hpf_enabled: false,
+            expander_enabled: false,
+            gate_enabled: false,
+            deesser_enabled: false,
+            eq_enabled: false,
+            comp_enabled: false,
+            limiter_enabled: true,
+            ..DspConfig::default()
+        };
+        let off_cfg = DspConfig {
+            limiter_enabled: false,
+            ..on_cfg.clone()
+        };
+        let params = AtomicParams::from_config(&on_cfg);
+
+        // Put a loud AC tone at the tail of frame 1 (sits inside the 240-sample limiter delay buffer).
+        let mut burst = [0.0_f32; FRAME_SIZE_SAMPLES];
+        for (i, s) in burst.iter_mut().enumerate().skip(280) {
+            *s = 0.8 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
+        }
+        let _ = chain.process_frame(&mut burst, &params);
+
+        // Toggle limiter OFF and flush DC blocker with silence.
+        params.apply_config(&off_cfg);
+        let mut silent = [0.0_f32; FRAME_SIZE_SAMPLES];
+        let _ = chain.process_frame(&mut silent, &params);
+
+        // Toggle limiter back ON with silence: the old delayed burst must NOT replay.
+        params.apply_config(&on_cfg);
+        let mut silent_after = [0.0_f32; FRAME_SIZE_SAMPLES];
+        let _ = chain.process_frame(&mut silent_after, &params);
+        let max_stale = silent_after
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0, f32::max);
+        assert!(
+            max_stale < 0.01,
+            "Stale audio leaked from limiter delay buffer: {max_stale}"
+        );
     }
 }

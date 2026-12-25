@@ -314,4 +314,92 @@ mod tests {
         let b = shared_live_params();
         assert!(Arc::ptr_eq(&a, &b));
     }
+
+    #[test]
+    fn rt_process_inplace_same_pointer_and_silent_flag() {
+        unsafe {
+            let mut cf_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(&CLSID_SAFI_APO, &IID_ICLASS_FACTORY, &mut cf_ptr),
+                S_OK
+            );
+            let cf_vtbl = &*(*(cf_ptr as *const *const IClassFactoryVtbl));
+            let mut apo_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (cf_vtbl.create_instance)(cf_ptr, std::ptr::null_mut(), &IID_IAPO, &mut apo_ptr),
+                S_OK
+            );
+            let apo_vtbl = &*(*(apo_ptr as *const *const IAudioProcessingObjectVtbl));
+            let mut rt_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (apo_vtbl.query_interface)(apo_ptr, &IID_IAPO_RT, &mut rt_ptr),
+                S_OK
+            );
+            let rt_vtbl = &*(*(rt_ptr as *const *const IAudioProcessingObjectRTVtbl));
+
+            // Identical in/out buffer pointers (true APO_FLAG_INPLACE contract).
+            let mut shared_buf = [0.2_f32; FRAME_SIZE_SAMPLES * 2];
+            let mut in_prop = com::ApoConnectionProperty {
+                p_buffer: shared_buf.as_mut_ptr(),
+                u32_valid_frame_count: shared_buf.len() as u32,
+                u32_buffer_flags: 0,
+                u32_signature: 0,
+            };
+            let mut out_prop = com::ApoConnectionProperty {
+                p_buffer: shared_buf.as_mut_ptr(),
+                u32_valid_frame_count: 0,
+                u32_buffer_flags: 0,
+                u32_signature: 0,
+            };
+            let in_ptrs = [&mut in_prop as *mut com::ApoConnectionProperty];
+            let mut out_ptrs = [&mut out_prop as *mut com::ApoConnectionProperty];
+            (rt_vtbl.apo_process)(rt_ptr, 1, in_ptrs.as_ptr(), 1, out_ptrs.as_mut_ptr());
+            assert!(shared_buf.iter().all(|s| s.is_finite()));
+            assert_eq!(out_prop.u32_valid_frame_count, shared_buf.len() as u32);
+
+            // Reset & verify BUFFER_SILENT with null input pointer outputs valid silence.
+            assert_eq!((apo_vtbl.reset)(apo_ptr), S_OK);
+            let mut silent_out = [1.0_f32; FRAME_SIZE_SAMPLES];
+            let mut s_in = com::ApoConnectionProperty {
+                p_buffer: std::ptr::null_mut(),
+                u32_valid_frame_count: silent_out.len() as u32,
+                u32_buffer_flags: com::BUFFER_SILENT,
+                u32_signature: 0,
+            };
+            let mut s_out = com::ApoConnectionProperty {
+                p_buffer: silent_out.as_mut_ptr(),
+                u32_valid_frame_count: 0,
+                u32_buffer_flags: 0,
+                u32_signature: 0,
+            };
+            let s_in_ptrs = [&mut s_in as *mut com::ApoConnectionProperty];
+            let mut s_out_ptrs = [&mut s_out as *mut com::ApoConnectionProperty];
+            (rt_vtbl.apo_process)(rt_ptr, 1, s_in_ptrs.as_ptr(), 1, s_out_ptrs.as_mut_ptr());
+            assert_eq!(s_out.u32_buffer_flags, com::BUFFER_SILENT);
+            assert!(silent_out.iter().all(|&s| s == 0.0));
+
+            (rt_vtbl.release)(rt_ptr);
+            (apo_vtbl.release)(apo_ptr);
+            (cf_vtbl.release)(cf_ptr);
+        }
+    }
+
+    #[test]
+    fn extensible_channel_mask_is_validated() {
+        let stereo_mask_ext = com::WaveFormatExtensible {
+            format: com::WaveFormatEx {
+                w_format_tag: 0xFFFE,
+                n_channels: 1,
+                n_samples_per_sec: 48_000,
+                n_avg_bytes_per_sec: 48_000 * 4,
+                n_block_align: 4,
+                w_bits_per_sample: 32,
+                cb_size: 22,
+            },
+            w_valid_bits_per_sample: 32,
+            dw_channel_mask: 0x3, // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT (invalid for mono!)
+            sub_format: com::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        };
+        assert!(!unsafe { com::is_supported_mono_f32_48k_ptr(&stereo_mask_ext.format) });
+    }
 }

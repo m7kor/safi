@@ -87,18 +87,18 @@ impl SpectrumAnalyzer {
             let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, max_bin);
             let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0, max_bin);
 
-            // RMS energy averaging inside each band for balanced studio visuals
+            // Total band power integration (Parseval energy sum) so a single tone
+            // reports a consistent level regardless of how many bins sit in its log band.
             let mut sum_sq = 0.0_f32;
-            let count = (b1 - b0 + 1) as f32;
             for c in &self.freq_buf[b0..=b1] {
                 let mag = (c.re * c.re + c.im * c.im).sqrt() / self.window_gain;
                 sum_sq += mag * mag;
             }
-            let rms = (sum_sq / count).sqrt();
-            let db = if rms <= 1e-6 {
+            let band_amp = sum_sq.sqrt();
+            let db = if band_amp <= 1e-6 {
                 -72.0
             } else {
-                20.0 * rms.log10()
+                20.0 * band_amp.log10()
             };
             let norm = ((db + 72.0) / 72.0).clamp(0.0, 1.0);
 
@@ -123,7 +123,7 @@ impl SpectrumAnalyzer {
 mod tests {
     use super::*;
 
-    fn peak_band_for_freq(freq_hz: f32) -> usize {
+    fn peak_band_and_level_for_freq(freq_hz: f32) -> (usize, f32) {
         let mut analyzer = SpectrumAnalyzer::new(48_000);
         let mut out = [0.0; SPECTRUM_BARS];
         let mut frame = [0.0_f32; FRAME_SIZE_SAMPLES];
@@ -138,7 +138,7 @@ mod tests {
         out.iter()
             .enumerate()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .map(|(i, _)| i)
+            .map(|(i, &v)| (i, v))
             .unwrap()
     }
 
@@ -151,13 +151,25 @@ mod tests {
 
     #[test]
     fn frequency_bands_increase_monotonically() {
-        let b100 = peak_band_for_freq(100.0);
-        let b1k = peak_band_for_freq(1_000.0);
-        let b5k = peak_band_for_freq(5_000.0);
-        let b15k = peak_band_for_freq(15_000.0);
+        let (b100, _) = peak_band_and_level_for_freq(100.0);
+        let (b1k, _) = peak_band_and_level_for_freq(1_000.0);
+        let (b5k, _) = peak_band_and_level_for_freq(5_000.0);
+        let (b15k, _) = peak_band_and_level_for_freq(15_000.0);
         assert!(
             b100 < b1k && b1k < b5k && b5k < b15k,
             "Unexpected band order: 100Hz={b100}, 1kHz={b1k}, 5kHz={b5k}, 15kHz={b15k}"
+        );
+    }
+
+    #[test]
+    fn equal_amplitude_tones_have_consistent_band_levels() {
+        let (_, l100) = peak_band_and_level_for_freq(100.0);
+        let (_, l1k) = peak_band_and_level_for_freq(1_000.0);
+        let (_, l5k) = peak_band_and_level_for_freq(5_000.0);
+        let spread = l100.max(l1k).max(l5k) - l100.min(l1k).min(l5k);
+        assert!(
+            spread < 0.08,
+            "Expected consistent amplitude across bands, got 100Hz={l100:.3}, 1kHz={l1k:.3}, 5kHz={l5k:.3}"
         );
     }
 }
