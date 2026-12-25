@@ -26,12 +26,53 @@ pub const IID_ISYSTEM_EFFECTS: Guid = Guid::new(
     [0xB3, 0x90, 0x8E, 0x88, 0x4E, 0x93, 0x89, 0xA9],
 );
 
+/// Returned by `IsInputFormatSupported` / `IsOutputFormatSupported` for incompatible formats.
+pub const APOERR_FORMAT_NOT_SUPPORTED: i32 = 0x887D_0003_u32 as i32;
+
+/// Minimal `WAVEFORMATEX` header matching Windows `mmreg.h`.
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy)]
+pub struct WaveFormatEx {
+    pub w_format_tag: u16,
+    pub n_channels: u16,
+    pub n_samples_per_sec: u32,
+    pub n_avg_bytes_per_sec: u32,
+    pub n_block_align: u16,
+    pub w_bits_per_sample: u16,
+    pub cb_size: u16,
+}
+
+/// Official `IAudioMediaType` vtable prefix (slots 0..=5).
+#[repr(C)]
+pub struct IAudioMediaTypeVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub is_compressed_format: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+    pub is_equal: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32) -> i32,
+    pub get_audio_format: unsafe extern "system" fn(*mut c_void) -> *const WaveFormatEx,
+}
+
+/// Validate that a `WAVEFORMATEX` matches SAFI's exact internal contract:
+/// **Mono (1 ch), Float32 (32-bit IEEE_FLOAT or EXTENSIBLE), 48,000 Hz**.
+#[inline]
+pub fn is_supported_mono_f32_48k(fmt: &WaveFormatEx) -> bool {
+    let tag = fmt.w_format_tag;
+    let ch = fmt.n_channels;
+    let sr = fmt.n_samples_per_sec;
+    let bits = fmt.w_bits_per_sample;
+    (tag == 3 || tag == 0xFFFE) && ch == 1 && sr == TARGET_SAMPLE_RATE && bits == 32
+}
+
+/// Official `IAudioSystemEffects` vtable from `audioenginebaseapo.h` (including `Initialize` at slot 3).
 #[repr(C)]
 pub struct IAudioSystemEffectsVtbl {
     pub query_interface:
         unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
     pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub initialize: unsafe extern "system" fn(*mut c_void, u32, *const u8) -> i32,
 }
 
 #[link(name = "ole32")]
@@ -368,12 +409,22 @@ unsafe extern "system" fn apo_is_fmt(
     if out.is_null() {
         return E_POINTER;
     }
+    *out = ptr::null_mut();
     if req.is_null() {
-        *out = ptr::null_mut();
         return E_POINTER;
     }
-    *out = req;
-    S_OK
+    let mt_vtbl = &*(*(req as *const *const IAudioMediaTypeVtbl));
+    let fmt_ptr = (mt_vtbl.get_audio_format)(req);
+    if fmt_ptr.is_null() {
+        return APOERR_FORMAT_NOT_SUPPORTED;
+    }
+    let fmt = *fmt_ptr;
+    if is_supported_mono_f32_48k(&fmt) {
+        *out = req;
+        S_OK
+    } else {
+        APOERR_FORMAT_NOT_SUPPORTED
+    }
 }
 unsafe extern "system" fn apo_get_ch(t: *mut c_void, p_ch: *mut u32) -> i32 {
     if p_ch.is_null() {
@@ -529,11 +580,16 @@ unsafe extern "system" fn sysfx_add(t: *mut c_void) -> u32 {
 unsafe extern "system" fn sysfx_rel(t: *mut c_void) -> u32 {
     SafiApoComObject::from_sysfx(t).release_inner()
 }
+unsafe extern "system" fn sysfx_init(t: *mut c_void, size: u32, data: *const u8) -> i32 {
+    let base = SafiApoComObject::from_sysfx(t) as *mut SafiApoComObject as *mut c_void;
+    apo_init(base, size, data)
+}
 
 static SYSFX_VTBL: IAudioSystemEffectsVtbl = IAudioSystemEffectsVtbl {
     query_interface: sysfx_qi,
     add_ref: sysfx_add,
     release: sysfx_rel,
+    initialize: sysfx_init,
 };
 
 // --- IClassFactory ---

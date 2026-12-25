@@ -39,6 +39,7 @@ pub struct AudioEngine {
     recorder: Arc<MicTestRecorder>,
     running: Arc<AtomicBool>,
     dropped_input_samples: Arc<AtomicU64>,
+    dropped_output_samples: Arc<AtomicU64>,
     output_underruns: Arc<AtomicU64>,
     input_stream: Option<Stream>,
     output_stream: Option<Stream>,
@@ -61,6 +62,7 @@ impl AudioEngine {
             recorder,
             running: Arc::new(AtomicBool::new(false)),
             dropped_input_samples: Arc::new(AtomicU64::new(0)),
+            dropped_output_samples: Arc::new(AtomicU64::new(0)),
             output_underruns: Arc::new(AtomicU64::new(0)),
             input_stream: None,
             output_stream: None,
@@ -82,6 +84,10 @@ impl AudioEngine {
 
     pub fn dropped_input_samples(&self) -> u64 {
         self.dropped_input_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_output_samples(&self) -> u64 {
+        self.dropped_output_samples.load(Ordering::Relaxed)
     }
 
     pub fn output_underruns(&self) -> u64 {
@@ -107,6 +113,7 @@ impl AudioEngine {
     ) -> Result<(), EngineError> {
         self.stop();
         self.dropped_input_samples.store(0, Ordering::Relaxed);
+        self.dropped_output_samples.store(0, Ordering::Relaxed);
         self.output_underruns.store(0, Ordering::Relaxed);
 
         let host = cpal::default_host();
@@ -268,45 +275,65 @@ impl AudioEngine {
                     .default_output_config()
                     .map_err(|e| EngineError::StreamError(e.to_string()))?;
                 let out_channels = out_cfg.channels() as usize;
+                let out_sr = out_cfg.sample_rate();
                 let out_format = out_cfg.sample_format();
                 let out_config: StreamConfig = out_cfg.into();
                 let underruns = Arc::clone(&self.output_underruns);
 
                 let stream = match out_format {
-                    SampleFormat::F32 => dev
-                        .build_output_stream(
+                    SampleFormat::F32 => {
+                        let mut out_rs = StreamingResampler::new(TARGET_SAMPLE_RATE, out_sr);
+                        let mut pending: Vec<f32> = Vec::with_capacity(16);
+                        dev.build_output_stream(
                             out_config,
                             move |data: &mut [f32], _| {
                                 for frame in data.chunks_mut(out_channels.max(1)) {
-                                    let sample = match out_cons.try_pop() {
-                                        Some(s) => s,
-                                        None => {
-                                            underruns.fetch_add(1, Ordering::Relaxed);
-                                            0.0
+                                    while pending.is_empty() {
+                                        let sample = match out_cons.try_pop() {
+                                            Some(s) => s,
+                                            None => {
+                                                underruns.fetch_add(1, Ordering::Relaxed);
+                                                0.0
+                                            }
+                                        };
+                                        out_rs.process_sample(sample, |y| pending.push(y));
+                                        if out_cons.is_empty() && pending.is_empty() {
+                                            pending.push(0.0);
                                         }
-                                    };
+                                    }
+                                    let out_s = pending.remove(0);
                                     for ch in frame.iter_mut() {
-                                        *ch = sample;
+                                        *ch = out_s;
                                     }
                                 }
                             },
                             |err| tracing::error!("Output stream error: {err}"),
                             None,
                         )
-                        .map_err(|e| EngineError::StreamError(e.to_string()))?,
-                    SampleFormat::I16 => dev
-                        .build_output_stream(
+                        .map_err(|e| EngineError::StreamError(e.to_string()))?
+                    }
+                    SampleFormat::I16 => {
+                        let mut out_rs = StreamingResampler::new(TARGET_SAMPLE_RATE, out_sr);
+                        let mut pending: Vec<f32> = Vec::with_capacity(16);
+                        dev.build_output_stream(
                             out_config,
                             move |data: &mut [i16], _| {
                                 for frame in data.chunks_mut(out_channels.max(1)) {
-                                    let sample = match out_cons.try_pop() {
-                                        Some(s) => s,
-                                        None => {
-                                            underruns.fetch_add(1, Ordering::Relaxed);
-                                            0.0
+                                    while pending.is_empty() {
+                                        let sample = match out_cons.try_pop() {
+                                            Some(s) => s,
+                                            None => {
+                                                underruns.fetch_add(1, Ordering::Relaxed);
+                                                0.0
+                                            }
+                                        };
+                                        out_rs.process_sample(sample, |y| pending.push(y));
+                                        if out_cons.is_empty() && pending.is_empty() {
+                                            pending.push(0.0);
                                         }
-                                    };
-                                    let s16 = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                                    }
+                                    let out_s = pending.remove(0);
+                                    let s16 = (out_s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                                     for ch in frame.iter_mut() {
                                         *ch = s16;
                                     }
@@ -315,7 +342,8 @@ impl AudioEngine {
                             |err| tracing::error!("Output stream error: {err}"),
                             None,
                         )
-                        .map_err(|e| EngineError::StreamError(e.to_string()))?,
+                        .map_err(|e| EngineError::StreamError(e.to_string()))?
+                    }
                     other => {
                         return Err(EngineError::StreamError(format!(
                             "Unsupported output sample format: {other:?}"
@@ -335,6 +363,7 @@ impl AudioEngine {
         let params = Arc::clone(&self.params);
         let telemetry = Arc::clone(&self.telemetry);
         let recorder = Arc::clone(&self.recorder);
+        let dropped_out = Arc::clone(&self.dropped_output_samples);
         let emit_output = output_stream.is_some();
 
         let dsp_thread = thread::Builder::new()
@@ -356,7 +385,9 @@ impl AudioEngine {
 
                         if emit_output {
                             for &s in wet_frame.iter() {
-                                let _ = out_prod.try_push(s);
+                                if out_prod.try_push(s).is_err() {
+                                    dropped_out.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                     } else {
@@ -364,14 +395,27 @@ impl AudioEngine {
                     }
                 }
             })
-            .map_err(|e| EngineError::StreamError(e.to_string()))?;
+            .map_err(|e| {
+                self.running.store(false, Ordering::Release);
+                EngineError::StreamError(e.to_string())
+            })?;
 
-        input_stream
-            .play()
-            .map_err(|e| EngineError::StreamError(e.to_string()))?;
+        // RAII-safe rollback: if play() fails, cleanly stop & join the spawned DSP worker!
+        if let Err(err) = input_stream.play() {
+            self.running.store(false, Ordering::Release);
+            drop(input_stream);
+            drop(output_stream);
+            let _ = dsp_thread.join();
+            return Err(EngineError::StreamError(err.to_string()));
+        }
         if let Some(ref os) = output_stream {
-            os.play()
-                .map_err(|e| EngineError::StreamError(e.to_string()))?;
+            if let Err(err) = os.play() {
+                self.running.store(false, Ordering::Release);
+                drop(input_stream);
+                drop(output_stream);
+                let _ = dsp_thread.join();
+                return Err(EngineError::StreamError(err.to_string()));
+            }
         }
 
         self.input_stream = Some(input_stream);

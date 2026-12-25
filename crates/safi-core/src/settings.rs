@@ -6,33 +6,23 @@ use std::time::Duration;
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// Selectable studio accent theme persisted in `settings.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccentTheme {
+    #[default]
     Teal,
     Amber,
     Ice,
 }
 
-impl Default for AccentTheme {
-    fn default() -> Self {
-        Self::Teal
-    }
-}
-
 /// Latency profile selector genuinely controlling ring buffer headroom and worker scheduling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LatencyMode {
+    #[default]
     UltraLow, // 10 ms frame budget, tight buffer
     Balanced, // 20 ms comfort buffer
     Safe,     // 40 ms maximum stability
-}
-
-impl Default for LatencyMode {
-    fn default() -> Self {
-        Self::UltraLow
-    }
 }
 
 impl LatencyMode {

@@ -103,13 +103,14 @@ impl MicTestRecorder {
         self.playing.load(Ordering::Acquire)
     }
 
-    /// Push one simultaneous dry/wet frame from the DSP worker thread (guaranteed sync).
+    /// Push one simultaneous dry/wet frame from the DSP worker thread using non-blocking `try_lock`
+    /// so the real-time audio worker never stalls on UI buffer copies.
     pub fn push_frame(&self, dry: &[f32], wet: &[f32]) {
         if !self.recording.load(Ordering::Acquire) {
             return;
         }
         let max_len = self.max_samples();
-        if let Ok(mut b) = self.buffers.lock() {
+        if let Ok(mut b) = self.buffers.try_lock() {
             let remaining = max_len.saturating_sub(b.dry.len());
             if remaining == 0 {
                 self.recording.store(false, Ordering::Release);

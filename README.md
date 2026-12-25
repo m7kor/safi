@@ -1,13 +1,14 @@
-# SAFI (صافي)
+# SAFI (صافي) — v0.3.0
 
 > **Pure signal. Zero bloat.**
 
-A **100% Pure Rust** real-time voice processing system and native Windows **Audio Processing Object (`safi_apo.dll`)** paired with a responsive dark-studio console built in **GPUI CE**.
+A **Pure Rust** real-time voice processing system and native Windows **Audio Processing Object (`safi_apo.dll`)** paired with a responsive dark-studio console built in **GPUI CE**.
 
 - **Zero VB-Cable / Virtual Audio Drivers**
 - **Zero Electron / Zero C++ Wrappers**
-- **Lock-Free Real-Time Audio Path** (`AtomicParams`, `AtomicTelemetry`, SPSC `ringbuf`)
-- **Live Sync** between the UI and `audiodg.exe` (`≤ 250 ms`, zero `Audiosrv` restarts)
+- **Writer-Serialized Seqlock** (`AtomicParams` with `Mutex` writer serialization + lock-free real-time reader)
+- **Live Sync** between the UI and `audiodg.exe` (`≤ 250 ms`, managed watcher thread pinned via `DLL_OBJECT_COUNT`)
+- **Bidirectional Resampling** (`hw_in_sr → 48 kHz DSP → hw_out_sr` for Live Monitor & Mic Test)
 
 ---
 
@@ -15,11 +16,11 @@ A **100% Pure Rust** real-time voice processing system and native Windows **Audi
 
 | Crate | Purpose |
 |---|---|
-| `crates/safi-core` | Platform-agnostic `DspConfig`, lock-free `AtomicParams`, `AtomicTelemetry` (incl. 32-bar waveform), TOML settings & presets |
-| `crates/safi-dsp` | Zero-allocation Pure Rust DSP chain: **2nd-order Butterworth HPF → `nnnoiseless` AI Denoise (`1x` / `2x ULTRA`) → Hysteresis Gate → 4-Band Voice EQ → Soft-Knee Compressor & Limiter** |
-| `crates/safi-audio` | Real-time `cpal` (WASAPI) capture/monitor engine, 640 ms SPSC `ringbuf`, **Dual DRY/WET Mic Test Recorder**, and pure-Rust 16-bit PCM WAV export |
-| `crates/safi-apo` | **1.58 MB** Pure Rust Windows COM **Audio Processing Object (`safi_apo.dll`)** implementing `IAudioProcessingObject`, `IAudioProcessingObjectRT`, `IAudioProcessingObjectConfiguration`, `IClassFactory`, `APO_REG_PROPERTIES`, double-buffered 480-sample FIFO, and a 250 ms background TOML live-sync watcher |
-| `crates/safi-ui` | Responsive **GPUI CE 0.3.0** dark studio console with live 32-bar waveform, `NR dB` indicator, `MIC TEST (A/B)`, custom presets, 3 accent themes, error banners, and a native **System Tray** icon |
+| `crates/safi-core` | Platform-agnostic `DspConfig::validate_and_normalize()`, writer-serialized seqlock `AtomicParams`, `AtomicTelemetry` (32-bar waveform), atomic TOML settings with `schema_version`, path-traversal-safe presets |
+| `crates/safi-dsp` | Zero-allocation Pure Rust DSP chain: **NaN Sanitizer → DC Blocker → Smoothed Input Gain → 2nd-order Butterworth HPF → `nnnoiseless` AI Denoise (`1x` / `2x ULTRA` + active `VAD`) → SR-derived Hysteresis Gate → 4-Band Voice EQ → Precomputed Compressor → Smoothed Output Gain → Final Brickwall Limiter** |
+| `crates/safi-audio` | Real-time `cpal` (WASAPI `F32`/`I16`/`I32`) engine with `LatencyMode`-driven ring buffers, RAII startup rollback, bidirectional `StreamingResampler` (with downsampling RC anti-aliasing filter), drop/underrun counters, non-blocking **Dual DRY/WET Mic Test Recorder**, and atomic WAV export |
+| `crates/safi-apo` | **1.58 MB** Pure Rust Windows COM **APO (`safi_apo.dll`)** implementing `IAudioProcessingObject`, `IAudioProcessingObjectRT` (`BUFFER_SILENT`-aware double-buffered 480-sample FIFO), `IAudioProcessingObjectConfiguration`, **`IAudioSystemEffects` (incl. `Initialize`)**, `IAudioMediaType` mono/f32/48 kHz validation, `APO_REG_PROPERTIES` (`CoTaskMemAlloc`), and managed live-sync watcher |
+| `crates/safi-ui` | Responsive **GPUI CE 0.3.0** dark studio console with dynamic `2×3` / `3×2` reflow, live 32-bar waveform, `NR dB` badge, `MIC TEST (A/B)`, custom presets, 3 accent themes, error banners, and a native **System Tray** icon |
 
 ---
 
@@ -28,7 +29,11 @@ A **100% Pure Rust** real-time voice processing system and native Windows **Audi
 Requirements: **Rust (MSVC toolchain on Windows)**
 
 ```powershell
-# Run all unit tests across the workspace
+# Format & lint
+cargo fmt --all -- --check
+cargo clippy -p safi-core -p safi-dsp -p safi-audio -p safi-apo --all-targets -- -D warnings
+
+# Run all unit tests
 cargo test -p safi-core -p safi-dsp -p safi-audio -p safi-apo
 
 # Build optimized Windows COM APO DLL (safi_apo.dll)
@@ -40,13 +45,13 @@ cargo run -p safi-ui
 
 ---
 
-## System-Wide Windows APO (Optional)
+## System-Wide Windows APO (Development / Local Testing)
 
-> Because `safi_apo.dll` is unsigned in local builds, Windows 11 requires `DisableProtectedAudioDG = 1` (official Windows developer flag) for `audiodg.exe` to load unsigned APO DLLs.
+> **Important limitation:** Local builds of `safi_apo.dll` are unsigned. Windows 11 requires `DisableProtectedAudioDG = 1` (Microsoft's developer test flag) to load unsigned APO DLLs inside `audiodg.exe`. Do **not** treat unsigned local builds as a production-signed public distribution.
 
 ```powershell
-# Attach (elevated PowerShell — saves backup to %APPDATA%\SAFI\apo_backup.json)
-.\crates\safi-apo\scripts\install_apo.ps1
+# Install (elevated PowerShell — auto-discovers DLL & saves backup to %APPDATA%\SAFI\apo_backup.json)
+.\crates\safi-apo\scripts\install_apo.ps1 -MicGuid "{YOUR-MIC-GUID}"
 
 # Restore & Remove (elevated PowerShell)
 .\crates\safi-apo\scripts\uninstall_apo.ps1
@@ -56,4 +61,4 @@ cargo run -p safi-ui
 
 ## License
 
-Dual-licensed under **MIT** or **Apache-2.0**.
+Dual-licensed under **[MIT](LICENSE-MIT)** or **[Apache-2.0](LICENSE-APACHE)**.

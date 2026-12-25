@@ -8,6 +8,7 @@ $backupPath = Join-Path $env:APPDATA "SAFI\apo_backup.json"
 $audioKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio"
 $apoRegKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio\AudioProcessingObjects\$clsid"
 $clsidKey = "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid"
+$inprocKey = "$clsidKey\InprocServer32"
 
 $backup = $null
 if (Test-Path $backupPath) {
@@ -21,7 +22,8 @@ if (-not [string]::IsNullOrWhiteSpace($MicGuid)) {
     $subKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\$MicGuid\FxProperties"
     $fxKeyPath = "HKLM:\$subKey"
     if (Test-Path $fxKeyPath) {
-        $currentSfx = (Get-ItemProperty -Path $fxKeyPath -ErrorAction SilentlyContinue).'{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5'
+        $fxProps = Get-ItemProperty -Path $fxKeyPath -ErrorAction SilentlyContinue
+        $currentSfx = $fxProps.'{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5'
         $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
             $subKey,
             [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
@@ -32,8 +34,13 @@ if (-not [string]::IsNullOrWhiteSpace($MicGuid)) {
                 if ($null -ne $backup -and $null -ne $backup.SFX_5 -and "$($backup.SFX_5)" -ne "") {
                     $rk.SetValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5", $backup.SFX_5, [Microsoft.Win32.RegistryValueKind]::String)
                 } elseif ("$currentSfx" -eq $clsid) {
-                    # Only delete SFX_5 if it actually belongs to SAFI!
                     $rk.DeleteValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5", $false)
+                }
+
+                if ($null -ne $backup -and $null -ne $backup.FX_Assoc_0 -and "$($backup.FX_Assoc_0)" -ne "") {
+                    $rk.SetValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0", $backup.FX_Assoc_0, [Microsoft.Win32.RegistryValueKind]::String)
+                } elseif ("$currentSfx" -eq $clsid) {
+                    $rk.DeleteValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0", $false)
                 }
             } finally {
                 $rk.Close()
@@ -52,7 +59,10 @@ if (Test-Path $apoRegKey) {
     Remove-Item -Path $apoRegKey -Recurse -Force
 }
 
-if (Test-Path $clsidKey) {
+if ($null -ne $backup -and $null -ne $backup.PreviousClsidDll -and "$($backup.PreviousClsidDll)" -ne "") {
+    New-Item -Path $inprocKey -Force | Out-Null
+    Set-ItemProperty -Path $inprocKey -Name "(Default)" -Value "$($backup.PreviousClsidDll)"
+} elseif (Test-Path $clsidKey) {
     Remove-Item -Path $clsidKey -Recurse -Force
 }
 

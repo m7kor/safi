@@ -79,29 +79,44 @@ pub extern "C" fn safi_apo_create() -> *mut SafiApoHandle {
     Box::into_raw(Box::new(SafiApoHandle::new()))
 }
 
+/// Reload DSP parameters from `%APPDATA%\SAFI\settings.toml`.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `safi_apo_create`.
 #[no_mangle]
-pub extern "C" fn safi_apo_reload_settings(handle: *mut SafiApoHandle) {
-    if let Some(h) = unsafe { handle.as_ref() } {
+pub unsafe extern "C" fn safi_apo_reload_settings(handle: *mut SafiApoHandle) {
+    if let Some(h) = handle.as_ref() {
         h.reload_settings();
     }
 }
 
+/// Process `len` mono `f32` samples in place.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `safi_apo_create`, and `samples` must point to
+/// `len` writable contiguous `f32` elements.
 #[no_mangle]
-pub extern "C" fn safi_apo_process_mono(handle: *mut SafiApoHandle, samples: *mut f32, len: usize) {
+pub unsafe extern "C" fn safi_apo_process_mono(
+    handle: *mut SafiApoHandle,
+    samples: *mut f32,
+    len: usize,
+) {
     if handle.is_null() || samples.is_null() || len == 0 {
         return;
     }
-    let h = unsafe { &mut *handle };
-    let buf = unsafe { std::slice::from_raw_parts_mut(samples, len) };
+    let h = &mut *handle;
+    let buf = std::slice::from_raw_parts_mut(samples, len);
     h.process_mono(buf);
 }
 
+/// Destroy a handle created by `safi_apo_create`.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `safi_apo_create` that has not been freed.
 #[no_mangle]
-pub extern "C" fn safi_apo_destroy(handle: *mut SafiApoHandle) {
+pub unsafe extern "C" fn safi_apo_destroy(handle: *mut SafiApoHandle) {
     if !handle.is_null() {
-        unsafe {
-            drop(Box::from_raw(handle));
-        }
+        drop(Box::from_raw(handle));
     }
 }
 
@@ -118,6 +133,10 @@ pub extern "system" fn DllCanUnloadNow() -> i32 {
     }
 }
 
+/// Standard COM class factory export.
+///
+/// # Safety
+/// `rclsid`, `riid`, and `ppv` must be valid pointers per the Windows COM `DllGetClassObject` contract.
 #[no_mangle]
 pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const Guid,
@@ -210,6 +229,10 @@ mod tests {
                 S_OK
             );
             let sysfx_vtbl = &*(*(sysfx_ptr as *const *const com::IAudioSystemEffectsVtbl));
+            assert_eq!(
+                (sysfx_vtbl.initialize)(sysfx_ptr, 0, std::ptr::null()),
+                S_OK
+            );
             (sysfx_vtbl.release)(sysfx_ptr);
 
             (apo_vtbl.release)(apo_ptr);
@@ -217,6 +240,33 @@ mod tests {
             // Watcher thread holds 1 reference while active, so DLL stays pinned safely.
             let _ = DllCanUnloadNow();
         }
+    }
+
+    #[test]
+    fn format_validator_accepts_only_mono_f32_48k() {
+        let ok_fmt = com::WaveFormatEx {
+            w_format_tag: 3, // IEEE_FLOAT
+            n_channels: 1,
+            n_samples_per_sec: 48_000,
+            n_avg_bytes_per_sec: 48_000 * 4,
+            n_block_align: 4,
+            w_bits_per_sample: 32,
+            cb_size: 0,
+        };
+        assert!(com::is_supported_mono_f32_48k(&ok_fmt));
+
+        let mut stereo = ok_fmt;
+        stereo.n_channels = 2;
+        assert!(!com::is_supported_mono_f32_48k(&stereo));
+
+        let mut sr44 = ok_fmt;
+        sr44.n_samples_per_sec = 44_100;
+        assert!(!com::is_supported_mono_f32_48k(&sr44));
+
+        let mut pcm16 = ok_fmt;
+        pcm16.w_format_tag = 1;
+        pcm16.w_bits_per_sample = 16;
+        assert!(!com::is_supported_mono_f32_48k(&pcm16));
     }
 
     #[test]

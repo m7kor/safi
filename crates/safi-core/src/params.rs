@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Guard against NaN / Infinity and clamp to `[min, max]`.
 #[inline]
@@ -143,9 +144,11 @@ fn load_f32(atom: &AtomicU32) -> f32 {
     f32::from_bits(atom.load(Ordering::Relaxed))
 }
 
-/// Lock-free atomic parameter bank protected by an even/odd generation seqlock
-/// so readers (`snapshot()`) always observe a coherent configuration across preset switches.
+/// Lock-free reader parameter bank protected by a serialized writer mutex + even/odd seqlock.
+/// Writers serialize via `writer_lock` (never acquired by the real-time audio reader), so
+/// concurrent writers can never corrupt the seqlock generation counter.
 pub struct AtomicParams {
+    writer_lock: Mutex<()>,
     version: AtomicU64,
 
     master_bypass: AtomicBool,
@@ -191,6 +194,7 @@ impl AtomicParams {
     pub fn from_config(cfg: &DspConfig) -> Self {
         let c = cfg.clone().validate_and_normalize();
         Self {
+            writer_lock: Mutex::new(()),
             version: AtomicU64::new(0),
             master_bypass: AtomicBool::new(c.master_bypass),
             input_gain_db: AtomicU32::new(c.input_gain_db.to_bits()),
@@ -225,9 +229,10 @@ impl AtomicParams {
         }
     }
 
-    /// Atomically apply an entire validated configuration using a seqlock generation bump.
+    /// Atomically apply an entire validated configuration using a writer-serialized seqlock.
     pub fn apply_config(&self, cfg: &DspConfig) {
         let c = cfg.clone().validate_and_normalize();
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Enter write (odd version)
         self.version.fetch_add(1, Ordering::AcqRel);
 
@@ -268,21 +273,23 @@ impl AtomicParams {
         self.version.fetch_add(1, Ordering::Release);
     }
 
-    /// Read a coherent snapshot via bounded seqlock retry (never blocks indefinitely).
+    /// Read a coherent snapshot via a true seqlock loop with an acquire fence.
+    /// Wait-free in practice because writers serialize briefly and never block readers.
     pub fn snapshot(&self) -> DspConfig {
-        for _ in 0..4 {
+        loop {
             let v1 = self.version.load(Ordering::Acquire);
             if v1 & 1 != 0 {
                 std::hint::spin_loop();
                 continue;
             }
             let cfg = self.read_raw();
-            let v2 = self.version.load(Ordering::Acquire);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let v2 = self.version.load(Ordering::Relaxed);
             if v1 == v2 {
                 return cfg;
             }
+            std::hint::spin_loop();
         }
-        self.read_raw().validate_and_normalize()
     }
 
     #[inline]
@@ -321,77 +328,93 @@ impl AtomicParams {
         }
     }
 
+    #[inline]
+    fn write_single(&self, f: impl FnOnce()) {
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.version.fetch_add(1, Ordering::AcqRel);
+        f();
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
     pub fn set_master_bypass(&self, v: bool) {
-        self.master_bypass.store(v, Ordering::Relaxed);
+        self.write_single(|| self.master_bypass.store(v, Ordering::Relaxed));
     }
     pub fn set_muted(&self, v: bool) {
-        self.muted.store(v, Ordering::Relaxed);
+        self.write_single(|| self.muted.store(v, Ordering::Relaxed));
     }
     pub fn set_input_gain_db(&self, v: f32) {
-        store_f32(&self.input_gain_db, sanitize_f32(v, 0.0, -24.0, 24.0));
+        self.write_single(|| store_f32(&self.input_gain_db, sanitize_f32(v, 0.0, -24.0, 24.0)));
     }
     pub fn set_output_gain_db(&self, v: f32) {
-        store_f32(&self.output_gain_db, sanitize_f32(v, 0.0, -24.0, 24.0));
+        self.write_single(|| store_f32(&self.output_gain_db, sanitize_f32(v, 0.0, -24.0, 24.0)));
     }
     pub fn set_hpf_enabled(&self, v: bool) {
-        self.hpf_enabled.store(v, Ordering::Relaxed);
+        self.write_single(|| self.hpf_enabled.store(v, Ordering::Relaxed));
     }
     pub fn set_hpf_cutoff_hz(&self, v: f32) {
-        store_f32(&self.hpf_cutoff_hz, sanitize_f32(v, 80.0, 20.0, 300.0));
+        self.write_single(|| store_f32(&self.hpf_cutoff_hz, sanitize_f32(v, 80.0, 20.0, 300.0)));
     }
     pub fn set_denoise_enabled(&self, v: bool) {
-        self.denoise_enabled.store(v, Ordering::Relaxed);
+        self.write_single(|| self.denoise_enabled.store(v, Ordering::Relaxed));
     }
     pub fn set_denoise_strength(&self, v: f32) {
-        store_f32(&self.denoise_strength, sanitize_f32(v, 0.9, 0.0, 1.0));
+        self.write_single(|| store_f32(&self.denoise_strength, sanitize_f32(v, 0.9, 0.0, 1.0)));
     }
     pub fn set_denoise_vad_threshold(&self, v: f32) {
-        store_f32(&self.denoise_vad_threshold, sanitize_f32(v, 0.55, 0.0, 1.0));
+        self.write_single(|| {
+            store_f32(&self.denoise_vad_threshold, sanitize_f32(v, 0.55, 0.0, 1.0))
+        });
     }
     pub fn set_denoise_ultra(&self, v: bool) {
-        self.denoise_ultra.store(v, Ordering::Relaxed);
+        self.write_single(|| self.denoise_ultra.store(v, Ordering::Relaxed));
     }
     pub fn set_gate_enabled(&self, v: bool) {
-        self.gate_enabled.store(v, Ordering::Relaxed);
+        self.write_single(|| self.gate_enabled.store(v, Ordering::Relaxed));
     }
     pub fn set_gate_threshold_db(&self, v: f32) {
-        store_f32(&self.gate_threshold_db, sanitize_f32(v, -48.0, -80.0, -6.0));
+        self.write_single(|| {
+            store_f32(&self.gate_threshold_db, sanitize_f32(v, -48.0, -80.0, -6.0))
+        });
     }
     pub fn set_gate_release_ms(&self, v: f32) {
-        store_f32(&self.gate_release_ms, sanitize_f32(v, 220.0, 10.0, 800.0));
+        self.write_single(|| store_f32(&self.gate_release_ms, sanitize_f32(v, 220.0, 10.0, 800.0)));
     }
     pub fn set_eq_enabled(&self, v: bool) {
-        self.eq_enabled.store(v, Ordering::Relaxed);
+        self.write_single(|| self.eq_enabled.store(v, Ordering::Relaxed));
     }
     pub fn set_eq_low_db(&self, v: f32) {
-        store_f32(&self.eq_low_db, sanitize_f32(v, 0.0, -12.0, 12.0));
+        self.write_single(|| store_f32(&self.eq_low_db, sanitize_f32(v, 0.0, -12.0, 12.0)));
     }
     pub fn set_eq_mud_db(&self, v: f32) {
-        store_f32(&self.eq_mud_db, sanitize_f32(v, 0.0, -12.0, 12.0));
+        self.write_single(|| store_f32(&self.eq_mud_db, sanitize_f32(v, 0.0, -12.0, 12.0)));
     }
     pub fn set_eq_presence_db(&self, v: f32) {
-        store_f32(&self.eq_presence_db, sanitize_f32(v, 0.0, -12.0, 12.0));
+        self.write_single(|| store_f32(&self.eq_presence_db, sanitize_f32(v, 0.0, -12.0, 12.0)));
     }
     pub fn set_eq_air_db(&self, v: f32) {
-        store_f32(&self.eq_air_db, sanitize_f32(v, 0.0, -12.0, 12.0));
+        self.write_single(|| store_f32(&self.eq_air_db, sanitize_f32(v, 0.0, -12.0, 12.0)));
     }
     pub fn set_comp_enabled(&self, v: bool) {
-        self.comp_enabled.store(v, Ordering::Relaxed);
+        self.write_single(|| self.comp_enabled.store(v, Ordering::Relaxed));
     }
     pub fn set_comp_threshold_db(&self, v: f32) {
-        store_f32(&self.comp_threshold_db, sanitize_f32(v, -18.0, -40.0, 0.0));
+        self.write_single(|| {
+            store_f32(&self.comp_threshold_db, sanitize_f32(v, -18.0, -40.0, 0.0))
+        });
     }
     pub fn set_comp_ratio(&self, v: f32) {
-        store_f32(&self.comp_ratio, sanitize_f32(v, 3.0, 1.0, 12.0));
+        self.write_single(|| store_f32(&self.comp_ratio, sanitize_f32(v, 3.0, 1.0, 12.0)));
     }
     pub fn set_comp_makeup_db(&self, v: f32) {
-        store_f32(&self.comp_makeup_db, sanitize_f32(v, 3.0, 0.0, 18.0));
+        self.write_single(|| store_f32(&self.comp_makeup_db, sanitize_f32(v, 3.0, 0.0, 18.0)));
     }
     pub fn set_limiter_enabled(&self, v: bool) {
-        self.limiter_enabled.store(v, Ordering::Relaxed);
+        self.write_single(|| self.limiter_enabled.store(v, Ordering::Relaxed));
     }
     pub fn set_limiter_ceiling_db(&self, v: f32) {
-        store_f32(&self.limiter_ceiling_db, sanitize_f32(v, -1.0, -6.0, -0.1));
+        self.write_single(|| {
+            store_f32(&self.limiter_ceiling_db, sanitize_f32(v, -1.0, -6.0, -0.1))
+        });
     }
 }
 
@@ -414,5 +437,49 @@ mod tests {
         assert_eq!(snap.output_gain_db, 24.0);
         assert_eq!(snap.hpf_cutoff_hz, 80.0);
         assert_eq!(snap.limiter_ceiling_db, -0.1);
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_coherent_snapshots() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let preset_a = DspConfig {
+            hpf_cutoff_hz: 60.0,
+            input_gain_db: -6.0,
+            ..DspConfig::default()
+        };
+        let preset_b = DspConfig {
+            hpf_cutoff_hz: 140.0,
+            input_gain_db: 6.0,
+            ..DspConfig::default()
+        };
+
+        let bank = Arc::new(AtomicParams::from_config(&preset_a));
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let b = Arc::clone(&bank);
+            let p = if tid % 2 == 0 {
+                preset_a.clone()
+            } else {
+                preset_b.clone()
+            };
+            handles.push(thread::spawn(move || {
+                for _ in 0..500 {
+                    b.apply_config(&p);
+                }
+            }));
+        }
+
+        for _ in 0..1000 {
+            let s = bank.snapshot();
+            let valid_a = s.hpf_cutoff_hz == 60.0 && s.input_gain_db == -6.0;
+            let valid_b = s.hpf_cutoff_hz == 140.0 && s.input_gain_db == 6.0;
+            assert!(valid_a || valid_b, "Torn snapshot observed: {s:?}");
+        }
+
+        for h in handles {
+            h.join().expect("writer thread finished");
+        }
     }
 }

@@ -24,6 +24,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Run clippy
+        run: cargo clippy -p safi-core -p safi-dsp -p safi-audio -p safi-apo --all-targets -- -D warnings
+
       - name: Run unit tests (core, dsp, audio, apo)
         run: cargo test -p safi-core -p safi-dsp -p safi-audio -p safi-apo
 
