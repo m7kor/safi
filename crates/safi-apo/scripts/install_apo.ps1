@@ -68,6 +68,13 @@ if (Test-Path $backupPath) {
 
 $startedChanges = $false
 try {
+    # 0. Copy DLL to protected Program Files location so unprivileged user apps cannot tamper with it.
+    $protectedDir = Join-Path $env:ProgramFiles "SAFI"
+    New-Item -ItemType Directory -Force -Path $protectedDir | Out-Null
+    $protectedDll = Join-Path $protectedDir "safi_apo.dll"
+    Copy-Item -Path $DllPath -Destination $protectedDll -Force
+    $DllPath = $protectedDll
+
     # 1. Register COM InprocServer32
     $startedChanges = $true
     New-Item -Path $inprocKey -Force | Out-Null

@@ -136,6 +136,9 @@ pub mod runtime {
         window: [f32; N_FFT],
         in_ring: [f32; N_FFT],
         ola: [f32; N_FFT],
+        /// 1-frame (10 ms) delay line keeping the dry path phase-aligned with DPDFNet STFT output
+        /// so dry/wet blending never causes comb filtering.
+        dry_delay: [f32; FRAME_SIZE_SAMPLES],
         spec: [f32; SPEC_LEN],
         spec_e: [f32; SPEC_LEN],
         fft: Arc<dyn Fft<f32>>,
@@ -213,6 +216,7 @@ pub mod runtime {
                 window: vorbis_window(),
                 in_ring: [0.0; N_FFT],
                 ola: [0.0; N_FFT],
+                dry_delay: [0.0; FRAME_SIZE_SAMPLES],
                 spec: [0.0; SPEC_LEN],
                 spec_e: [0.0; SPEC_LEN],
                 fft,
@@ -235,6 +239,7 @@ pub mod runtime {
             self.state_out.fill(0.0);
             self.in_ring.fill(0.0);
             self.ola.fill(0.0);
+            self.dry_delay.fill(0.0);
         }
 
         /// Process one 480-sample (10 ms @ 48 kHz) mono hop in place.
@@ -317,10 +322,13 @@ pub mod runtime {
                 self.ola[i] += self.scratch[i].re * norm * self.window[i];
             }
 
-            // 4. Dry/wet blend
-            for (dst, &wet) in samples.iter_mut().zip(self.ola[..HOP].iter()) {
+            // 4. Phase-aligned dry/wet blend
+            for (idx, dst) in samples.iter_mut().enumerate() {
+                let delayed_dry = self.dry_delay[idx];
+                self.dry_delay[idx] = *dst;
+                let wet = self.ola[idx];
                 let w = if wet.is_finite() { wet } else { 0.0 };
-                *dst = *dst * dry_mix + w * mix;
+                *dst = delayed_dry * dry_mix + w * mix;
             }
             Ok(())
         }

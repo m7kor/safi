@@ -56,6 +56,26 @@ struct SafiApp {
     devices: DeviceInventory,
     notice: StatusNotice,
     show_notice: bool,
+    apo_installed: bool,
+}
+
+/// Real check against the official Windows AudioEngine APO registration key.
+fn is_apo_registered() -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{8B7E4E5A-9C12-4A4E-B71D-5AF1A0D10001}",
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 impl SafiApp {
@@ -190,6 +210,7 @@ impl SafiApp {
             devices,
             show_notice: notice.kind != NoticeKind::Info,
             notice,
+            apo_installed: is_apo_registered(),
         }
     }
 
@@ -688,12 +709,9 @@ impl SafiApp {
                                                     .text_color(t.text_primary)
                                                     .child("SAFI"),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(t.text_muted)
-                                                    .child("صافي · v1.0"),
-                                            ),
+                                            .child(div().text_xs().text_color(t.text_muted).child(
+                                                concat!("صافي · v", env!("CARGO_PKG_VERSION")),
+                                            )),
                                     ),
                             ),
                     )
@@ -846,13 +864,29 @@ impl SafiApp {
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(999.0))
-                            .bg(t.accent_dim)
+                            .bg(if self.apo_installed {
+                                t.accent_dim
+                            } else {
+                                t.control_bg
+                            })
                             .border_1()
-                            .border_color(t.accent)
+                            .border_color(if self.apo_installed {
+                                t.accent
+                            } else {
+                                t.border
+                            })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.accent)
-                            .child("● APO SYNC"),
+                            .text_color(if self.apo_installed {
+                                t.accent
+                            } else {
+                                t.text_muted
+                            })
+                            .child(if self.apo_installed {
+                                "● APO SYNC"
+                            } else {
+                                "○ APO OFF"
+                            }),
                     ),
             )
             .child(
@@ -2338,6 +2372,7 @@ impl SafiApp {
                                             if app.settings.active_preset_id == del_id {
                                                 app.settings.active_preset_id =
                                                     "voice_focus".into();
+                                                app.persist_settings();
                                             }
                                             app.set_notice(
                                                 NoticeKind::Info,
@@ -2686,7 +2721,11 @@ impl SafiApp {
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.accent)
-                            .child("SAFI v1.0 · PURE RUST 5-CRATE ARCHITECTURE"),
+                            .child(concat!(
+                            "SAFI v",
+                            env!("CARGO_PKG_VERSION"),
+                            " · PURE RUST 5-CRATE ARCHITECTURE"
+                        )),
                     )
                     .child(div().text_sm().text_color(t.text_primary).child("• safi-core — Persistent TOML settings, presets, lock-free AtomicParams & Telemetry"))
                     .child(div().text_sm().text_color(t.text_primary).child("• safi-dsp — Zero-alloc HPF, nnnoiseless (1x/2x), Gate, 4-Band EQ, Comp/Limiter"))
@@ -2827,6 +2866,14 @@ fn run_doctor() {
             "found"
         } else {
             "not found in cwd"
+        }
+    );
+    println!(
+        "APO Registered: {}",
+        if is_apo_registered() {
+            "yes (AudioEngine)"
+        } else {
+            "no"
         }
     );
 }

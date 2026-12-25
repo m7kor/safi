@@ -71,4 +71,10 @@ if (Test-Path $backupPath) {
 }
 
 Restart-Service -Name Audiosrv -Force
+
+$protectedDll = Join-Path $env:ProgramFiles "SAFI\safi_apo.dll"
+if (Test-Path $protectedDll) {
+    Remove-Item -Path $protectedDll -Force -ErrorAction SilentlyContinue
+}
+
 Write-Output "SAFI APO removed & original Windows settings restored cleanly."
