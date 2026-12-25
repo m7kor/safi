@@ -1,0 +1,10 @@
+LIBRARY safi_apo
+EXPORTS
+    DllCanUnloadNow      PRIVATE
+    DllGetClassObject    PRIVATE
+    DllRegisterServer    PRIVATE
+    DllUnregisterServer  PRIVATE
+    safi_apo_create
+    safi_apo_reload_settings
+    safi_apo_process_mono
+    safi_apo_destroy

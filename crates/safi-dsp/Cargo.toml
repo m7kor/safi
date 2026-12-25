@@ -1,0 +1,9 @@
+[package]
+name = "safi-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+safi-core.workspace = true
+nnnoiseless.workspace = true

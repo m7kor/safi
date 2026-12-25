@@ -1,0 +1,13 @@
+[package]
+name = "safi-apo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "safi_apo"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+safi-core.workspace = true
+safi-dsp.workspace = true

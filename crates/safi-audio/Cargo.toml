@@ -1,0 +1,12 @@
+[package]
+name = "safi-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+safi-core.workspace = true
+safi-dsp.workspace = true
+cpal.workspace = true
+ringbuf.workspace = true
+tracing.workspace = true

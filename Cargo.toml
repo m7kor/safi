@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/safi-core",
+    "crates/safi-dsp",
+    "crates/safi-audio",
+    "crates/safi-apo",
+    "crates/safi-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+safi-core = { path = "crates/safi-core" }
+safi-dsp = { path = "crates/safi-dsp" }
+safi-audio = { path = "crates/safi-audio" }
+
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+nnnoiseless = "0.5.2"
+cpal = "0.18.2"
+ringbuf = "0.6.1"
+gpui = { package = "gpui-ce", version = "0.3.0" }
+gpui_platform = { package = "gpui_ce_platform", version = "0.3.0" }
+tray-icon = "0.29.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

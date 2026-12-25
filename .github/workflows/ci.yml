@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  windows-build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests (core, dsp, audio, apo)
+        run: cargo test -p safi-core -p safi-dsp -p safi-audio -p safi-apo
+
+      - name: Build release safi_apo.dll
+        run: cargo build --release -p safi-apo
+
+      - name: Check safi-ui (GPUI CE)
+        run: cargo check -p safi-ui

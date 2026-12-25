@@ -1,0 +1,532 @@
+//! Pure Rust Windows COM Audio Processing Object (APO) implementation.
+//!
+//! Strictly follows Microsoft `audioenginebaseapo.h` IIDs and vtable ordering:
+//! - `IUnknown`
+//! - `IClassFactory`
+//! - `IAudioProcessingObject` (`FD7F2B29-24D0-4b5c-B177-592C39F9CA10`)
+//! - `IAudioProcessingObjectRT` (`9E1D6A6D-DDBC-4E95-A4C7-AD64BA37846C`)
+//! - `IAudioProcessingObjectConfiguration` (`0E5ED805-ABA6-49c3-8F9A-2B8C889C4FA8`)
+
+use crate::sync::shared_live_params;
+use safi_core::{AppSettings, AtomicParams, FRAME_SIZE_SAMPLES, TARGET_SAMPLE_RATE};
+use safi_dsp::SignalChain;
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoTaskMemAlloc(cb: usize) -> *mut c_void;
+}
+
+/// Official Windows `APO_REG_PROPERTIES` structure from `audioenginebaseapo.h`.
+#[repr(C)]
+pub struct ApoRegProperties {
+    pub clsid: Guid,
+    pub flags: u32,
+    pub sz_friendly_name: [u16; 256],
+    pub sz_copyright_info: [u16; 256],
+    pub u32_major_version: u32,
+    pub u32_minor_version: u32,
+    pub u32_min_input_connections: u32,
+    pub u32_max_input_connections: u32,
+    pub u32_min_output_connections: u32,
+    pub u32_max_output_connections: u32,
+    pub u32_max_instances: u32,
+    pub u32_num_apo_interfaces: u32,
+    pub iid_apo_interface_list: [Guid; 1],
+}
+
+fn write_utf16_fixed(dst: &mut [u16; 256], text: &str) {
+    for (i, ch) in text.encode_utf16().take(255).enumerate() {
+        dst[i] = ch;
+    }
+}
+
+/// HRESULT constants.
+pub const S_OK: i32 = 0;
+pub const S_FALSE: i32 = 1;
+pub const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
+pub const E_POINTER: i32 = 0x8000_4003_u32 as i32;
+pub const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
+pub const CLASS_E_NOAGGREGATION: i32 = 0x8004_0110_u32 as i32;
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = 0x8004_0111_u32 as i32;
+
+/// Global count of live COM objects and server locks (for `DllCanUnloadNow`).
+pub static DLL_OBJECT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Guid {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+impl Guid {
+    pub const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
+        Self {
+            data1,
+            data2,
+            data3,
+            data4,
+        }
+    }
+}
+
+pub const CLSID_SAFI_APO: Guid = Guid::new(
+    0x8B7E_4E5A,
+    0x9C12,
+    0x4A4E,
+    [0xB7, 0x1D, 0x5A, 0xF1, 0xA0, 0xD1, 0x00, 0x01],
+);
+pub const IID_IUNKNOWN: Guid = Guid::new(
+    0x0000_0000,
+    0x0000,
+    0x0000,
+    [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+);
+pub const IID_ICLASS_FACTORY: Guid = Guid::new(
+    0x0000_0001,
+    0x0000,
+    0x0000,
+    [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+);
+pub const IID_IAPO: Guid = Guid::new(
+    0xFD7F_2B29,
+    0x24D0,
+    0x4B5C,
+    [0xB1, 0x77, 0x59, 0x2C, 0x39, 0xF9, 0xCA, 0x10],
+);
+pub const IID_IAPO_RT: Guid = Guid::new(
+    0x9E1D_6A6D,
+    0xDDBC,
+    0x4E95,
+    [0xA4, 0xC7, 0xAD, 0x64, 0xBA, 0x37, 0x84, 0x6C],
+);
+pub const IID_IAPO_CONFIG: Guid = Guid::new(
+    0x0E5E_D805,
+    0xABA6,
+    0x49C3,
+    [0x8F, 0x9A, 0x2B, 0x8C, 0x88, 0x9C, 0x4F, 0xA8],
+);
+
+#[repr(C)]
+pub struct ApoConnectionProperty {
+    pub p_buffer: *mut f32,
+    pub u32_valid_frame_count: u32,
+    pub u32_buffer_flags: u32,
+    pub u32_signature: u32,
+}
+
+#[repr(C)]
+pub struct IAudioProcessingObjectVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub reset: unsafe extern "system" fn(*mut c_void) -> i32,
+    pub get_latency: unsafe extern "system" fn(*mut c_void, *mut i64) -> i32,
+    pub get_registration_properties: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+    pub initialize: unsafe extern "system" fn(*mut c_void, u32, *const u8) -> i32,
+    pub is_input_format_supported:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut *mut c_void) -> i32,
+    pub is_output_format_supported:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut *mut c_void) -> i32,
+    pub get_input_channel_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
+}
+
+#[repr(C)]
+pub struct IAudioProcessingObjectRTVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub apo_process: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const *mut ApoConnectionProperty,
+        u32,
+        *mut *mut ApoConnectionProperty,
+    ),
+    pub calc_input_frames: unsafe extern "system" fn(*mut c_void, u32) -> u32,
+    pub calc_output_frames: unsafe extern "system" fn(*mut c_void, u32) -> u32,
+}
+
+#[repr(C)]
+pub struct IAudioProcessingObjectConfigVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub lock_for_process: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const *const c_void,
+        u32,
+        *const *const c_void,
+    ) -> i32,
+    pub unlock_for_process: unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+#[repr(C)]
+pub struct IClassFactoryVtbl {
+    pub query_interface:
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub create_instance:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    pub lock_server: unsafe extern "system" fn(*mut c_void, i32) -> i32,
+}
+
+/// Complete Pure Rust COM object exposing all 3 Windows APO interfaces.
+#[repr(C)]
+pub struct SafiApoComObject {
+    apo_vtbl: *const IAudioProcessingObjectVtbl,
+    rt_vtbl: *const IAudioProcessingObjectRTVtbl,
+    cfg_vtbl: *const IAudioProcessingObjectConfigVtbl,
+    ref_count: AtomicU32,
+    channels: u32,
+    chain: SignalChain,
+    params: Arc<AtomicParams>,
+    in_buf: [f32; FRAME_SIZE_SAMPLES],
+    out_buf: [f32; FRAME_SIZE_SAMPLES],
+    pos: usize,
+}
+
+impl SafiApoComObject {
+    pub fn new_boxed() -> *mut Self {
+        DLL_OBJECT_COUNT.fetch_add(1, Ordering::AcqRel);
+        Box::into_raw(Box::new(Self {
+            apo_vtbl: &APO_VTBL,
+            rt_vtbl: &APO_RT_VTBL,
+            cfg_vtbl: &APO_CFG_VTBL,
+            ref_count: AtomicU32::new(1),
+            channels: 1,
+            chain: SignalChain::new(TARGET_SAMPLE_RATE),
+            params: shared_live_params(),
+            in_buf: [0.0; FRAME_SIZE_SAMPLES],
+            out_buf: [0.0; FRAME_SIZE_SAMPLES],
+            pos: 0,
+        }))
+    }
+
+    unsafe fn from_rt<'a>(this: *mut c_void) -> &'a mut Self {
+        let base = (this as *mut u8).sub(std::mem::size_of::<*const c_void>());
+        &mut *(base as *mut Self)
+    }
+
+    unsafe fn from_cfg<'a>(this: *mut c_void) -> &'a mut Self {
+        let base = (this as *mut u8).sub(std::mem::size_of::<*const c_void>() * 2);
+        &mut *(base as *mut Self)
+    }
+
+    unsafe fn query_inner(&mut self, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+        if riid.is_null() || ppv.is_null() {
+            return E_POINTER;
+        }
+        *ppv = ptr::null_mut();
+        let iid = *riid;
+        let base = self as *mut Self;
+
+        if iid == IID_IUNKNOWN || iid == IID_IAPO {
+            *ppv = base as *mut c_void;
+        } else if iid == IID_IAPO_RT {
+            *ppv = (&mut self.rt_vtbl) as *mut *const IAudioProcessingObjectRTVtbl as *mut c_void;
+        } else if iid == IID_IAPO_CONFIG {
+            *ppv =
+                (&mut self.cfg_vtbl) as *mut *const IAudioProcessingObjectConfigVtbl as *mut c_void;
+        } else {
+            return E_NOINTERFACE;
+        }
+
+        self.ref_count.fetch_add(1, Ordering::Relaxed);
+        S_OK
+    }
+
+    unsafe fn add_ref_inner(&self) -> u32 {
+        self.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe fn release_inner(&mut self) -> u32 {
+        let prev = self.ref_count.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            DLL_OBJECT_COUNT.fetch_sub(1, Ordering::AcqRel);
+            drop(Box::from_raw(self as *mut Self));
+            0
+        } else {
+            prev - 1
+        }
+    }
+}
+
+// --- IAudioProcessingObject vtable ---
+unsafe extern "system" fn apo_qi(t: *mut c_void, r: *const Guid, p: *mut *mut c_void) -> i32 {
+    (*(t as *mut SafiApoComObject)).query_inner(r, p)
+}
+unsafe extern "system" fn apo_add(t: *mut c_void) -> u32 {
+    (*(t as *mut SafiApoComObject)).add_ref_inner()
+}
+unsafe extern "system" fn apo_rel(t: *mut c_void) -> u32 {
+    (*(t as *mut SafiApoComObject)).release_inner()
+}
+unsafe extern "system" fn apo_reset(t: *mut c_void) -> i32 {
+    let o = &mut *(t as *mut SafiApoComObject);
+    o.chain.reset();
+    o.in_buf.fill(0.0);
+    o.out_buf.fill(0.0);
+    o.pos = 0;
+    S_OK
+}
+unsafe extern "system" fn apo_get_latency(_t: *mut c_void, p_time: *mut i64) -> i32 {
+    if p_time.is_null() {
+        return E_POINTER;
+    }
+    // 10 ms frame latency in 100-nanosecond REFERENCE_TIME units.
+    *p_time = 100_000;
+    S_OK
+}
+unsafe extern "system" fn apo_get_reg_props(_t: *mut c_void, pp: *mut *mut c_void) -> i32 {
+    if pp.is_null() {
+        return E_POINTER;
+    }
+    let size = std::mem::size_of::<ApoRegProperties>();
+    let raw = CoTaskMemAlloc(size) as *mut ApoRegProperties;
+    if raw.is_null() {
+        *pp = ptr::null_mut();
+        return 0x8007_000E_u32 as i32; // E_OUTOFMEMORY
+    }
+    ptr::write_bytes(raw, 0, 1);
+    let props = &mut *raw;
+    props.clsid = CLSID_SAFI_APO;
+    // APO_FLAG_FRAMESPERSECOND_MUST_MATCH | BITSPERSAMPLE | SAMPLESPERFRAME | INPLACE
+    props.flags = 0x01 | 0x02 | 0x04 | 0x08;
+    write_utf16_fixed(&mut props.sz_friendly_name, "SAFI Pure Rust Audio Processor");
+    write_utf16_fixed(&mut props.sz_copyright_info, "SAFI Audio (MIT/Apache-2.0)");
+    props.u32_major_version = 1;
+    props.u32_minor_version = 0;
+    props.u32_min_input_connections = 1;
+    props.u32_max_input_connections = 1;
+    props.u32_min_output_connections = 1;
+    props.u32_max_output_connections = 1;
+    props.u32_max_instances = 0xFFFF_FFFF;
+    props.u32_num_apo_interfaces = 1;
+    props.iid_apo_interface_list[0] = IID_IAPO;
+
+    *pp = raw as *mut c_void;
+    S_OK
+}
+unsafe extern "system" fn apo_init(t: *mut c_void, _size: u32, _data: *const u8) -> i32 {
+    let o = &*(t as *mut SafiApoComObject);
+    let settings = AppSettings::load();
+    o.params.apply_config(&settings.dsp_config);
+    S_OK
+}
+unsafe extern "system" fn apo_is_fmt(_t: *mut c_void, _opp: *mut c_void, req: *mut c_void, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() {
+        *out = req;
+    }
+    S_OK
+}
+unsafe extern "system" fn apo_get_ch(t: *mut c_void, p_ch: *mut u32) -> i32 {
+    if p_ch.is_null() {
+        return E_POINTER;
+    }
+    *p_ch = (*(t as *mut SafiApoComObject)).channels;
+    S_OK
+}
+
+static APO_VTBL: IAudioProcessingObjectVtbl = IAudioProcessingObjectVtbl {
+    query_interface: apo_qi,
+    add_ref: apo_add,
+    release: apo_rel,
+    reset: apo_reset,
+    get_latency: apo_get_latency,
+    get_registration_properties: apo_get_reg_props,
+    initialize: apo_init,
+    is_input_format_supported: apo_is_fmt,
+    is_output_format_supported: apo_is_fmt,
+    get_input_channel_count: apo_get_ch,
+};
+
+// --- IAudioProcessingObjectRT vtable ---
+unsafe extern "system" fn rt_qi(t: *mut c_void, r: *const Guid, p: *mut *mut c_void) -> i32 {
+    SafiApoComObject::from_rt(t).query_inner(r, p)
+}
+unsafe extern "system" fn rt_add(t: *mut c_void) -> u32 {
+    SafiApoComObject::from_rt(t).add_ref_inner()
+}
+unsafe extern "system" fn rt_rel(t: *mut c_void) -> u32 {
+    SafiApoComObject::from_rt(t).release_inner()
+}
+unsafe extern "system" fn rt_process(
+    t: *mut c_void,
+    in_count: u32,
+    pp_in: *const *mut ApoConnectionProperty,
+    out_count: u32,
+    pp_out: *mut *mut ApoConnectionProperty,
+) {
+    if in_count == 0 || out_count == 0 || pp_in.is_null() || pp_out.is_null() {
+        return;
+    }
+    let in_prop = *pp_in;
+    let out_prop = *pp_out;
+    if in_prop.is_null() || out_prop.is_null() {
+        return;
+    }
+    let in_ref = &*in_prop;
+    let out_ref = &mut *out_prop;
+    let frames = in_ref.u32_valid_frame_count as usize;
+    if in_ref.p_buffer.is_null() || out_ref.p_buffer.is_null() || frames == 0 {
+        return;
+    }
+
+    let o = SafiApoComObject::from_rt(t);
+    let src = std::slice::from_raw_parts(in_ref.p_buffer, frames);
+    let dst = std::slice::from_raw_parts_mut(out_ref.p_buffer, frames);
+
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        // Double-buffered 480-sample FIFO: emit previous processed sample while collecting next frame.
+        let out_sample = o.out_buf[o.pos];
+        o.in_buf[o.pos] = s;
+        o.pos += 1;
+        if o.pos == FRAME_SIZE_SAMPLES {
+            o.out_buf.copy_from_slice(&o.in_buf);
+            let _ = o.chain.process_frame(&mut o.out_buf, &o.params);
+            o.pos = 0;
+        }
+        *d = out_sample;
+    }
+
+    out_ref.u32_valid_frame_count = in_ref.u32_valid_frame_count;
+    out_ref.u32_buffer_flags = in_ref.u32_buffer_flags;
+}
+unsafe extern "system" fn rt_calc_frames(_t: *mut c_void, count: u32) -> u32 {
+    count
+}
+
+static APO_RT_VTBL: IAudioProcessingObjectRTVtbl = IAudioProcessingObjectRTVtbl {
+    query_interface: rt_qi,
+    add_ref: rt_add,
+    release: rt_rel,
+    apo_process: rt_process,
+    calc_input_frames: rt_calc_frames,
+    calc_output_frames: rt_calc_frames,
+};
+
+// --- IAudioProcessingObjectConfiguration vtable ---
+unsafe extern "system" fn cfg_qi(t: *mut c_void, r: *const Guid, p: *mut *mut c_void) -> i32 {
+    SafiApoComObject::from_cfg(t).query_inner(r, p)
+}
+unsafe extern "system" fn cfg_add(t: *mut c_void) -> u32 {
+    SafiApoComObject::from_cfg(t).add_ref_inner()
+}
+unsafe extern "system" fn cfg_rel(t: *mut c_void) -> u32 {
+    SafiApoComObject::from_cfg(t).release_inner()
+}
+unsafe extern "system" fn cfg_lock(
+    t: *mut c_void,
+    _in_c: u32,
+    _in_p: *const *const c_void,
+    _out_c: u32,
+    _out_p: *const *const c_void,
+) -> i32 {
+    let o = SafiApoComObject::from_cfg(t);
+    let settings = AppSettings::load();
+    o.params.apply_config(&settings.dsp_config);
+    S_OK
+}
+unsafe extern "system" fn cfg_unlock(_t: *mut c_void) -> i32 {
+    S_OK
+}
+
+static APO_CFG_VTBL: IAudioProcessingObjectConfigVtbl = IAudioProcessingObjectConfigVtbl {
+    query_interface: cfg_qi,
+    add_ref: cfg_add,
+    release: cfg_rel,
+    lock_for_process: cfg_lock,
+    unlock_for_process: cfg_unlock,
+};
+
+// --- IClassFactory ---
+#[repr(C)]
+pub struct SafiClassFactory {
+    vtbl: *const IClassFactoryVtbl,
+    ref_count: AtomicU32,
+}
+
+impl SafiClassFactory {
+    pub fn new_boxed() -> *mut Self {
+        DLL_OBJECT_COUNT.fetch_add(1, Ordering::AcqRel);
+        Box::into_raw(Box::new(Self {
+            vtbl: &CF_VTBL,
+            ref_count: AtomicU32::new(1),
+        }))
+    }
+}
+
+unsafe extern "system" fn cf_qi(t: *mut c_void, r: *const Guid, p: *mut *mut c_void) -> i32 {
+    if r.is_null() || p.is_null() {
+        return E_POINTER;
+    }
+    *p = ptr::null_mut();
+    if *r == IID_IUNKNOWN || *r == IID_ICLASS_FACTORY {
+        *p = t;
+        (*(t as *mut SafiClassFactory))
+            .ref_count
+            .fetch_add(1, Ordering::Relaxed);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+unsafe extern "system" fn cf_add(t: *mut c_void) -> u32 {
+    (*(t as *mut SafiClassFactory))
+        .ref_count
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+}
+unsafe extern "system" fn cf_rel(t: *mut c_void) -> u32 {
+    let f = &mut *(t as *mut SafiClassFactory);
+    let prev = f.ref_count.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        DLL_OBJECT_COUNT.fetch_sub(1, Ordering::AcqRel);
+        drop(Box::from_raw(f as *mut SafiClassFactory));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "system" fn cf_create(
+    _t: *mut c_void,
+    outer: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if !outer.is_null() {
+        return CLASS_E_NOAGGREGATION;
+    }
+    let obj = SafiApoComObject::new_boxed();
+    let hr = (*obj).query_inner(riid, ppv);
+    (*obj).release_inner();
+    hr
+}
+unsafe extern "system" fn cf_lock(_t: *mut c_void, f_lock: i32) -> i32 {
+    if f_lock != 0 {
+        DLL_OBJECT_COUNT.fetch_add(1, Ordering::AcqRel);
+    } else {
+        DLL_OBJECT_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+    S_OK
+}
+
+static CF_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
+    query_interface: cf_qi,
+    add_ref: cf_add,
+    release: cf_rel,
+    create_instance: cf_create,
+    lock_server: cf_lock,
+};
