@@ -9,7 +9,8 @@ use crate::limiter::LookAheadLimiter;
 use crate::meter::measure_block;
 use crate::spectrum::SpectrumAnalyzer;
 use safi_core::{
-    db_to_linear, AtomicParams, TelemetrySnapshot, FRAME_SIZE_SAMPLES, SPECTRUM_BARS, WAVEFORM_BARS,
+    db_to_linear, AtomicParams, DenoiserModel, TelemetrySnapshot, FRAME_SIZE_SAMPLES,
+    SPECTRUM_BARS, WAVEFORM_BARS,
 };
 use std::time::Instant;
 
@@ -41,6 +42,11 @@ pub struct SignalChain {
     prev_eq_enabled: bool,
     prev_comp_enabled: bool,
     prev_limiter_enabled: bool,
+    prev_denoiser_model: DenoiserModel,
+    #[cfg(feature = "dpdfnet")]
+    dpdfnet2: Option<crate::dpdfnet::runtime::DpdfNetSession>,
+    #[cfg(feature = "dpdfnet")]
+    dpdfnet8: Option<crate::dpdfnet::runtime::DpdfNetSession>,
     // HushMic-inspired Adaptive CPU Ladder: steps down Ultra -> Standard under sustained load.
     cpu_ema_pct: f32,
     high_cpu_streak: u16,
@@ -77,6 +83,11 @@ impl SignalChain {
             prev_eq_enabled: false,
             prev_comp_enabled: false,
             prev_limiter_enabled: false,
+            prev_denoiser_model: DenoiserModel::Rnnoise,
+            #[cfg(feature = "dpdfnet")]
+            dpdfnet2: None,
+            #[cfg(feature = "dpdfnet")]
+            dpdfnet8: None,
             cpu_ema_pct: 0.0,
             high_cpu_streak: 0,
             low_cpu_streak: 0,
@@ -94,6 +105,38 @@ impl SignalChain {
             self.ultra_throttled = false;
             self.high_cpu_streak = 0;
             self.low_cpu_streak = 0;
+        }
+    }
+
+    /// Preload optional DPDFNet ONNX models from disk **before** entering the real-time loop.
+    /// Zero disk I/O ever occurs inside `process_frame()`.
+    pub fn preload_dpdfnet_models(&mut self) {
+        #[cfg(feature = "dpdfnet")]
+        {
+            if let Some((path, true)) = crate::dpdfnet::resolve_model_path(DenoiserModel::DpdfNet2)
+            {
+                match crate::dpdfnet::runtime::DpdfNetSession::load(DenoiserModel::DpdfNet2, &path)
+                {
+                    Ok(sess) => {
+                        self.dpdfnet2 = Some(sess);
+                    }
+                    Err(e) => {
+                        eprintln!("SAFI: failed to load DPDFNet-2: {e}");
+                    }
+                }
+            }
+            if let Some((path, true)) = crate::dpdfnet::resolve_model_path(DenoiserModel::DpdfNet8)
+            {
+                match crate::dpdfnet::runtime::DpdfNetSession::load(DenoiserModel::DpdfNet8, &path)
+                {
+                    Ok(sess) => {
+                        self.dpdfnet8 = Some(sess);
+                    }
+                    Err(e) => {
+                        eprintln!("SAFI: failed to load DPDFNet-8: {e}");
+                    }
+                }
+            }
         }
     }
 
@@ -189,23 +232,50 @@ impl SignalChain {
             }
             self.prev_hpf_enabled = cfg.hpf_enabled;
 
-            // 3. AI Noise Suppressor (nnnoiseless — 1x Standard or 2x Ultra + VAD threshold)
+            // 3. AI Noise Suppressor (nnnoiseless RNNoise or preloaded DPDFNet-2/8 ONNX model)
             if cfg.denoise_enabled {
-                if !self.prev_denoise_enabled {
+                if !self.prev_denoise_enabled || self.prev_denoiser_model != cfg.denoiser_model {
                     self.denoiser.reset_rt();
+                    #[cfg(feature = "dpdfnet")]
+                    {
+                        if let Some(s) = self.dpdfnet2.as_mut() {
+                            s.reset();
+                        }
+                        if let Some(s) = self.dpdfnet8.as_mut() {
+                            s.reset();
+                        }
+                    }
                 }
                 let (_, pre_rms_db) = measure_block(frame);
-                let effective_ultra = cfg.denoise_ultra && !self.ultra_throttled;
-                self.denoiser.process_frame(
-                    frame,
-                    cfg.denoise_strength,
-                    cfg.denoise_vad_threshold,
-                    effective_ultra,
-                );
+                #[cfg_attr(not(feature = "dpdfnet"), allow(unused_mut))]
+                let mut used_dpdfnet = false;
+                #[cfg(feature = "dpdfnet")]
+                {
+                    let target = match cfg.denoiser_model {
+                        DenoiserModel::DpdfNet2 => self.dpdfnet2.as_mut(),
+                        DenoiserModel::DpdfNet8 => self.dpdfnet8.as_mut(),
+                        DenoiserModel::Rnnoise => None,
+                    };
+                    if let Some(sess) = target {
+                        if sess.process_frame(frame, cfg.denoise_strength).is_ok() {
+                            used_dpdfnet = true;
+                        }
+                    }
+                }
+                if !used_dpdfnet {
+                    let effective_ultra = cfg.denoise_ultra && !self.ultra_throttled;
+                    self.denoiser.process_frame(
+                        frame,
+                        cfg.denoise_strength,
+                        cfg.denoise_vad_threshold,
+                        effective_ultra,
+                    );
+                }
                 let (_, post_rms_db) = measure_block(frame);
                 denoise_reduction_db = (post_rms_db - pre_rms_db).min(0.0);
             }
             self.prev_denoise_enabled = cfg.denoise_enabled;
+            self.prev_denoiser_model = cfg.denoiser_model;
 
             // 4. EasyEffects-inspired Soft Downward Expander
             if cfg.expander_enabled {
@@ -436,6 +506,15 @@ impl SignalChain {
         self.comp.reset();
         self.limiter.reset();
         self.spectrum.reset();
+        #[cfg(feature = "dpdfnet")]
+        {
+            if let Some(s) = self.dpdfnet2.as_mut() {
+                s.reset();
+            }
+            if let Some(s) = self.dpdfnet8.as_mut() {
+                s.reset();
+            }
+        }
     }
 }
 

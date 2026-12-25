@@ -1,4 +1,4 @@
-# SAFI (صافي) — v0.10.0
+# SAFI (صافي) — v0.11.0
 
 > **Pure signal. Zero bloat.**
 

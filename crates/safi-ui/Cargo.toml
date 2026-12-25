@@ -10,8 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 safi-core.workspace = true
-safi-dsp.workspace = true
-safi-audio.workspace = true
+safi-dsp = { workspace = true, features = ["dpdfnet"] }
+safi-audio = { workspace = true, features = ["dpdfnet"] }
 gpui.workspace = true
 gpui_platform.workspace = true
 tray-icon.workspace = true

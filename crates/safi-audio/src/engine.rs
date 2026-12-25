@@ -395,6 +395,7 @@ impl AudioEngine {
             .name("safi-dsp-worker".into())
             .spawn(move || {
                 let mut chain = SignalChain::new(TARGET_SAMPLE_RATE);
+                chain.preload_dpdfnet_models();
                 let mut dry_frame = [0.0_f32; FRAME_SIZE_SAMPLES];
                 let mut wet_frame = [0.0_f32; FRAME_SIZE_SAMPLES];
 

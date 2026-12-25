@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+dpdfnet = ["safi-dsp/dpdfnet"]
+
 [dependencies]
 safi-core.workspace = true
 safi-dsp.workspace = true
