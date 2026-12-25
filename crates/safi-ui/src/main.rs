@@ -1615,55 +1615,77 @@ impl SafiApp {
         let c_gate = self
             .module_card(
                 "04",
-                "Noise Gate",
-                "Optional hard gate (off for zero chop)",
-                "mod-gate",
-                cfg.gate_enabled,
+                "Expander & Gate",
+                "EasyEffects soft expander + optional gate",
+                "mod-expander",
+                cfg.expander_enabled,
                 |app, _| {
-                    app.settings.dsp_config.gate_enabled = !app.settings.dsp_config.gate_enabled;
+                    app.settings.dsp_config.expander_enabled =
+                        !app.settings.dsp_config.expander_enabled;
                     app.params
-                        .set_gate_enabled(app.settings.dsp_config.gate_enabled);
+                        .set_expander_enabled(app.settings.dsp_config.expander_enabled);
                 },
                 cx,
             )
             .child(self.param_fader(
-                "gate-th",
-                "Threshold",
-                format!("{:.0} dB", cfg.gate_threshold_db),
-                (cfg.gate_threshold_db + 80.0) / 74.0,
+                "exp-th",
+                "Exp Threshold",
+                format!("{:.0} dB", cfg.expander_threshold_db),
+                (cfg.expander_threshold_db + 70.0) / 58.0,
                 |app| {
-                    app.settings.dsp_config.gate_threshold_db =
-                        (app.settings.dsp_config.gate_threshold_db - 2.0).max(-80.0);
+                    app.settings.dsp_config.expander_threshold_db =
+                        (app.settings.dsp_config.expander_threshold_db - 2.0).max(-70.0);
                     app.params
-                        .set_gate_threshold_db(app.settings.dsp_config.gate_threshold_db);
+                        .set_expander_threshold_db(app.settings.dsp_config.expander_threshold_db);
                 },
                 |app| {
-                    app.settings.dsp_config.gate_threshold_db =
-                        (app.settings.dsp_config.gate_threshold_db + 2.0).min(-6.0);
+                    app.settings.dsp_config.expander_threshold_db =
+                        (app.settings.dsp_config.expander_threshold_db + 2.0).min(-12.0);
                     app.params
-                        .set_gate_threshold_db(app.settings.dsp_config.gate_threshold_db);
+                        .set_expander_threshold_db(app.settings.dsp_config.expander_threshold_db);
                 },
                 cx,
             ))
             .child(self.param_fader(
-                "gate-rel",
-                "Release",
-                format!("{:.0} ms", cfg.gate_release_ms),
-                (cfg.gate_release_ms - 10.0) / 790.0,
+                "exp-ratio",
+                "Exp Ratio",
+                format!("{:.1}:1", cfg.expander_ratio),
+                (cfg.expander_ratio - 1.0) / 7.0,
                 |app| {
-                    app.settings.dsp_config.gate_release_ms =
-                        (app.settings.dsp_config.gate_release_ms - 15.0).max(10.0);
+                    app.settings.dsp_config.expander_ratio =
+                        (app.settings.dsp_config.expander_ratio - 0.2).max(1.0);
                     app.params
-                        .set_gate_release_ms(app.settings.dsp_config.gate_release_ms);
+                        .set_expander_ratio(app.settings.dsp_config.expander_ratio);
                 },
                 |app| {
-                    app.settings.dsp_config.gate_release_ms =
-                        (app.settings.dsp_config.gate_release_ms + 15.0).min(800.0);
+                    app.settings.dsp_config.expander_ratio =
+                        (app.settings.dsp_config.expander_ratio + 0.2).min(8.0);
                     app.params
-                        .set_gate_release_ms(app.settings.dsp_config.gate_release_ms);
+                        .set_expander_ratio(app.settings.dsp_config.expander_ratio);
                 },
                 cx,
-            ));
+            ))
+            .child(
+                div()
+                    .mt_auto()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(t.text_muted).child("Hard Gate"))
+                    .child(self.pill_switch(
+                        "mod-gate",
+                        cfg.gate_enabled,
+                        "ON",
+                        "OFF",
+                        |app, _| {
+                            app.settings.dsp_config.gate_enabled =
+                                !app.settings.dsp_config.gate_enabled;
+                            app.params
+                                .set_gate_enabled(app.settings.dsp_config.gate_enabled);
+                        },
+                        cx,
+                    )),
+            );
 
         let c_eq = self
             .module_card(
@@ -1811,7 +1833,121 @@ impl SafiApp {
             root = root.child(self.render_notice_banner(cx));
         }
 
-        root = root.child(hero_strip).child(mic_test_strip);
+        // Live 32-band EasyEffects-style FFT Spectrum Analyzer (80 Hz -> 16 kHz)
+        let mut fft_strip = div()
+            .w_full()
+            .h(px(46.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(10.0))
+            .bg(t.card_bg)
+            .border_1()
+            .border_color(t.border_soft)
+            .flex()
+            .items_end()
+            .gap(px(3.0));
+        for &bin in &snap.spectrum {
+            let h_frac = bin.clamp(0.05, 1.0);
+            fft_strip = fft_strip.child(div().flex_1().h(relative(h_frac)).rounded(px(2.0)).bg(
+                if bin > 0.85 {
+                    t.red
+                } else if bin > 0.55 {
+                    t.amber
+                } else {
+                    t.accent
+                },
+            ));
+        }
+
+        // EasyEffects-inspired De-esser card
+        let c_deesser = self
+            .module_card(
+                "07",
+                "De-esser",
+                "Split-band sibilance control (5.8 kHz)",
+                "mod-deesser",
+                cfg.deesser_enabled,
+                |app, _| {
+                    app.settings.dsp_config.deesser_enabled =
+                        !app.settings.dsp_config.deesser_enabled;
+                    app.params
+                        .set_deesser_enabled(app.settings.dsp_config.deesser_enabled);
+                },
+                cx,
+            )
+            .child(self.meter_bar(
+                "Sibilance GR",
+                ((-snap.deesser_gr_db) / 12.0).clamp(0.0, 1.0),
+                format!("{:.1} dB", snap.deesser_gr_db),
+                t.amber,
+                false,
+            ))
+            .child(self.param_fader(
+                "deess-amt",
+                "Amount",
+                format!("{:.0}%", cfg.deesser_amount * 100.0),
+                cfg.deesser_amount,
+                |app| {
+                    app.settings.dsp_config.deesser_amount =
+                        (app.settings.dsp_config.deesser_amount - 0.05).max(0.0);
+                    app.params
+                        .set_deesser_amount(app.settings.dsp_config.deesser_amount);
+                },
+                |app| {
+                    app.settings.dsp_config.deesser_amount =
+                        (app.settings.dsp_config.deesser_amount + 0.05).min(1.0);
+                    app.params
+                        .set_deesser_amount(app.settings.dsp_config.deesser_amount);
+                },
+                cx,
+            ));
+
+        let c_limiter = self
+            .module_card(
+                "08",
+                "Look-Ahead Limiter",
+                "5 ms transparent brickwall ceiling",
+                "mod-limiter",
+                cfg.limiter_enabled,
+                |app, _| {
+                    app.settings.dsp_config.limiter_enabled =
+                        !app.settings.dsp_config.limiter_enabled;
+                    app.params
+                        .set_limiter_enabled(app.settings.dsp_config.limiter_enabled);
+                },
+                cx,
+            )
+            .child(self.meter_bar(
+                "Limiter GR",
+                ((-snap.limiter_gr_db) / 12.0).clamp(0.0, 1.0),
+                format!("{:.1} dB", snap.limiter_gr_db),
+                t.red,
+                false,
+            ))
+            .child(self.param_fader(
+                "lim-ceil",
+                "Ceiling",
+                format!("{:.1} dBTP", cfg.limiter_ceiling_db),
+                (cfg.limiter_ceiling_db + 6.0) / 5.9,
+                |app| {
+                    app.settings.dsp_config.limiter_ceiling_db =
+                        (app.settings.dsp_config.limiter_ceiling_db - 0.2).max(-6.0);
+                    app.params
+                        .set_limiter_ceiling_db(app.settings.dsp_config.limiter_ceiling_db);
+                },
+                |app| {
+                    app.settings.dsp_config.limiter_ceiling_db =
+                        (app.settings.dsp_config.limiter_ceiling_db + 0.2).min(-0.1);
+                    app.params
+                        .set_limiter_ceiling_db(app.settings.dsp_config.limiter_ceiling_db);
+                },
+                cx,
+            ));
+
+        root = root
+            .child(hero_strip)
+            .child(fft_strip)
+            .child(mic_test_strip);
 
         if wide_3col {
             root.child(
@@ -1831,6 +1967,14 @@ impl SafiApp {
                     .child(c_gate)
                     .child(c_eq)
                     .child(c_comp),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(px(12.0))
+                    .child(c_deesser)
+                    .child(c_limiter),
             )
         } else {
             root.child(
@@ -1857,6 +2001,14 @@ impl SafiApp {
                     .child(c_eq)
                     .child(c_comp),
             )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(px(12.0))
+                    .child(c_deesser)
+                    .child(c_limiter),
+            )
         }
     }
 
@@ -1882,6 +2034,23 @@ impl SafiApp {
                     .hover(|s| s.border_color(t.accent))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.settings.selected_input = Some(name.clone());
+                        // EasyEffects-inspired Preset Autoloading per microphone
+                        if let Some(pid) = app.settings.autoload_presets.get(&name).cloned() {
+                            if let Some(preset) = app
+                                .factory_presets
+                                .iter()
+                                .chain(app.custom_presets.iter())
+                                .find(|p| p.id == pid)
+                                .cloned()
+                            {
+                                app.settings.active_preset_id = preset.id;
+                                app.apply_dsp_config(preset.config);
+                                app.set_notice(
+                                    NoticeKind::Info,
+                                    format!("Autoloaded preset: {}", preset.name),
+                                );
+                            }
+                        }
                         app.persist_settings();
                         app.restart_if_running();
                         cx.notify();

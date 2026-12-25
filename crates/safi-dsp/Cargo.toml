@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 safi-core.workspace = true
 nnnoiseless.workspace = true
+realfft.workspace = true

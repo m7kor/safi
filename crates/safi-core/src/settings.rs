@@ -1,5 +1,6 @@
 use crate::params::DspConfig;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -75,6 +76,9 @@ pub struct AppSettings {
     pub accent_theme: AccentTheme,
     pub latency_mode: LatencyMode,
     pub compact_meters: bool,
+    /// EasyEffects-inspired Preset Autoloading: maps microphone device name -> preset id.
+    #[serde(default)]
+    pub autoload_presets: BTreeMap<String, String>,
     pub dsp_config: DspConfig,
 }
 
@@ -90,6 +94,7 @@ impl Default for AppSettings {
             accent_theme: AccentTheme::Teal,
             latency_mode: LatencyMode::UltraLow,
             compact_meters: false,
+            autoload_presets: BTreeMap::new(),
             dsp_config: DspConfig::default(),
         }
     }

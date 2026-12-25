@@ -9,7 +9,7 @@ pub use preset::{
     validate_preset_id, Preset,
 };
 pub use settings::{AccentTheme, AppSettings, LatencyMode};
-pub use telemetry::{AtomicTelemetry, TelemetrySnapshot, WAVEFORM_BARS};
+pub use telemetry::{AtomicTelemetry, TelemetrySnapshot, SPECTRUM_BARS, WAVEFORM_BARS};
 
 /// Target sample rate required natively by `nnnoiseless` (RNNoise).
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;

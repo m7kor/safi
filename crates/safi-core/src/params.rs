@@ -38,6 +38,16 @@ pub struct DspConfig {
     /// Cascaded 2-pass neural denoising for loud/noisy rooms.
     pub denoise_ultra: bool,
 
+    // EasyEffects-inspired Soft Downward Expander (gentler than hard Gate)
+    pub expander_enabled: bool,
+    pub expander_threshold_db: f32,
+    pub expander_ratio: f32,
+
+    // EasyEffects-inspired Split-Band De-esser (tames s / sh / س / ش sibilance)
+    pub deesser_enabled: bool,
+    pub deesser_threshold_db: f32,
+    pub deesser_amount: f32,
+
     // Noise Gate
     pub gate_enabled: bool,
     pub gate_threshold_db: f32,
@@ -76,6 +86,14 @@ impl Default for DspConfig {
             denoise_vad_threshold: 0.55,
             denoise_ultra: false,
 
+            expander_enabled: true,
+            expander_threshold_db: -44.0,
+            expander_ratio: 2.2,
+
+            deesser_enabled: true,
+            deesser_threshold_db: -24.0,
+            deesser_amount: 0.45,
+
             gate_enabled: false,
             gate_threshold_db: -48.0,
             gate_attack_ms: 2.0,
@@ -113,6 +131,22 @@ impl DspConfig {
             0.0,
             1.0,
         );
+
+        self.expander_threshold_db = sanitize_f32(
+            self.expander_threshold_db,
+            def.expander_threshold_db,
+            -70.0,
+            -12.0,
+        );
+        self.expander_ratio = sanitize_f32(self.expander_ratio, def.expander_ratio, 1.0, 8.0);
+
+        self.deesser_threshold_db = sanitize_f32(
+            self.deesser_threshold_db,
+            def.deesser_threshold_db,
+            -45.0,
+            -6.0,
+        );
+        self.deesser_amount = sanitize_f32(self.deesser_amount, def.deesser_amount, 0.0, 1.0);
 
         self.gate_threshold_db =
             sanitize_f32(self.gate_threshold_db, def.gate_threshold_db, -80.0, -6.0);
@@ -164,6 +198,14 @@ pub struct AtomicParams {
     denoise_vad_threshold: AtomicU32,
     denoise_ultra: AtomicBool,
 
+    expander_enabled: AtomicBool,
+    expander_threshold_db: AtomicU32,
+    expander_ratio: AtomicU32,
+
+    deesser_enabled: AtomicBool,
+    deesser_threshold_db: AtomicU32,
+    deesser_amount: AtomicU32,
+
     gate_enabled: AtomicBool,
     gate_threshold_db: AtomicU32,
     gate_attack_ms: AtomicU32,
@@ -209,6 +251,14 @@ impl AtomicParams {
             denoise_vad_threshold: AtomicU32::new(c.denoise_vad_threshold.to_bits()),
             denoise_ultra: AtomicBool::new(c.denoise_ultra),
 
+            expander_enabled: AtomicBool::new(c.expander_enabled),
+            expander_threshold_db: AtomicU32::new(c.expander_threshold_db.to_bits()),
+            expander_ratio: AtomicU32::new(c.expander_ratio.to_bits()),
+
+            deesser_enabled: AtomicBool::new(c.deesser_enabled),
+            deesser_threshold_db: AtomicU32::new(c.deesser_threshold_db.to_bits()),
+            deesser_amount: AtomicU32::new(c.deesser_amount.to_bits()),
+
             gate_enabled: AtomicBool::new(c.gate_enabled),
             gate_threshold_db: AtomicU32::new(c.gate_threshold_db.to_bits()),
             gate_attack_ms: AtomicU32::new(c.gate_attack_ms.to_bits()),
@@ -249,6 +299,16 @@ impl AtomicParams {
         store_f32(&self.denoise_strength, c.denoise_strength);
         store_f32(&self.denoise_vad_threshold, c.denoise_vad_threshold);
         self.denoise_ultra.store(c.denoise_ultra, Ordering::Relaxed);
+
+        self.expander_enabled
+            .store(c.expander_enabled, Ordering::Relaxed);
+        store_f32(&self.expander_threshold_db, c.expander_threshold_db);
+        store_f32(&self.expander_ratio, c.expander_ratio);
+
+        self.deesser_enabled
+            .store(c.deesser_enabled, Ordering::Relaxed);
+        store_f32(&self.deesser_threshold_db, c.deesser_threshold_db);
+        store_f32(&self.deesser_amount, c.deesser_amount);
 
         self.gate_enabled.store(c.gate_enabled, Ordering::Relaxed);
         store_f32(&self.gate_threshold_db, c.gate_threshold_db);
@@ -307,6 +367,14 @@ impl AtomicParams {
             denoise_strength: load_f32(&self.denoise_strength),
             denoise_vad_threshold: load_f32(&self.denoise_vad_threshold),
             denoise_ultra: self.denoise_ultra.load(Ordering::Relaxed),
+
+            expander_enabled: self.expander_enabled.load(Ordering::Relaxed),
+            expander_threshold_db: load_f32(&self.expander_threshold_db),
+            expander_ratio: load_f32(&self.expander_ratio),
+
+            deesser_enabled: self.deesser_enabled.load(Ordering::Relaxed),
+            deesser_threshold_db: load_f32(&self.deesser_threshold_db),
+            deesser_amount: load_f32(&self.deesser_amount),
 
             gate_enabled: self.gate_enabled.load(Ordering::Relaxed),
             gate_threshold_db: load_f32(&self.gate_threshold_db),
@@ -367,6 +435,34 @@ impl AtomicParams {
     }
     pub fn set_denoise_ultra(&self, v: bool) {
         self.write_single(|| self.denoise_ultra.store(v, Ordering::Relaxed));
+    }
+    pub fn set_expander_enabled(&self, v: bool) {
+        self.write_single(|| self.expander_enabled.store(v, Ordering::Relaxed));
+    }
+    pub fn set_expander_threshold_db(&self, v: f32) {
+        self.write_single(|| {
+            store_f32(
+                &self.expander_threshold_db,
+                sanitize_f32(v, -44.0, -70.0, -12.0),
+            )
+        });
+    }
+    pub fn set_expander_ratio(&self, v: f32) {
+        self.write_single(|| store_f32(&self.expander_ratio, sanitize_f32(v, 2.2, 1.0, 8.0)));
+    }
+    pub fn set_deesser_enabled(&self, v: bool) {
+        self.write_single(|| self.deesser_enabled.store(v, Ordering::Relaxed));
+    }
+    pub fn set_deesser_threshold_db(&self, v: f32) {
+        self.write_single(|| {
+            store_f32(
+                &self.deesser_threshold_db,
+                sanitize_f32(v, -24.0, -45.0, -6.0),
+            )
+        });
+    }
+    pub fn set_deesser_amount(&self, v: f32) {
+        self.write_single(|| store_f32(&self.deesser_amount, sanitize_f32(v, 0.45, 0.0, 1.0)));
     }
     pub fn set_gate_enabled(&self, v: bool) {
         self.write_single(|| self.gate_enabled.store(v, Ordering::Relaxed));

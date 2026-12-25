@@ -1,14 +1,20 @@
 use crate::compressor::CompressorLimiter;
+use crate::deesser::DeEsser;
 use crate::denoiser::Denoiser;
 use crate::eq::VoiceEq;
+use crate::expander::DownwardExpander;
 use crate::gate::NoiseGate;
 use crate::highpass::HighPassFilter;
+use crate::limiter::LookAheadLimiter;
 use crate::meter::measure_block;
-use safi_core::{db_to_linear, AtomicParams, TelemetrySnapshot, FRAME_SIZE_SAMPLES, WAVEFORM_BARS};
+use crate::spectrum::SpectrumAnalyzer;
+use safi_core::{
+    db_to_linear, AtomicParams, TelemetrySnapshot, FRAME_SIZE_SAMPLES, SPECTRUM_BARS, WAVEFORM_BARS,
+};
 use std::time::Instant;
 
 /// Unified, zero-allocation Pure Rust voice processing signal chain:
-/// `Sanitize -> DC Block -> Input Gain (smoothed) -> HPF -> AI Denoise (nnnoiseless) -> Gate -> 4-Band EQ -> Compressor -> Output Gain (smoothed) -> Final Brickwall Limiter`.
+/// `Sanitize -> DC Block -> Input Gain -> HPF -> AI Denoise (nnnoiseless) -> Expander -> Gate -> De-esser -> 4-Band EQ -> Compressor -> Output Gain -> Look-Ahead Limiter`.
 pub struct SignalChain {
     sample_rate: f32,
     dc_prev_in: f32,
@@ -17,9 +23,13 @@ pub struct SignalChain {
     smoothed_out_gain: f32,
     hpf: HighPassFilter,
     denoiser: Denoiser,
+    expander: DownwardExpander,
     gate: NoiseGate,
+    deesser: DeEsser,
     eq: VoiceEq,
     comp: CompressorLimiter,
+    limiter: LookAheadLimiter,
+    spectrum: SpectrumAnalyzer,
 }
 
 impl SignalChain {
@@ -33,15 +43,18 @@ impl SignalChain {
             smoothed_out_gain: 1.0,
             hpf: HighPassFilter::new(sr, 80.0),
             denoiser: Denoiser::new(),
+            expander: DownwardExpander::new(sr),
             gate: NoiseGate::new(sr),
+            deesser: DeEsser::new(sr),
             eq: VoiceEq::new(sr),
             comp: CompressorLimiter::new(sr),
+            limiter: LookAheadLimiter::new(sr),
+            spectrum: SpectrumAnalyzer::new(sample_rate),
         }
     }
 
     #[inline]
     fn dc_block(&mut self, x: f32) -> f32 {
-        // 1-pole DC blocker (~10 Hz cutoff @ 48 kHz)
         let y = x - self.dc_prev_in + 0.9985 * self.dc_prev_out;
         self.dc_prev_in = x;
         self.dc_prev_out = y;
@@ -57,7 +70,6 @@ impl SignalChain {
         let start = Instant::now();
         let cfg = params.snapshot();
 
-        // Sanitize NaN/Infinity right at entry
         for s in frame.iter_mut() {
             if !s.is_finite() {
                 *s = 0.0;
@@ -77,13 +89,15 @@ impl SignalChain {
                 denoise_reduction_db: 0.0,
                 gate_open: false,
                 comp_gr_db: 0.0,
+                deesser_gr_db: 0.0,
+                limiter_gr_db: 0.0,
                 cpu_load_pct: 0.0,
                 clipping: false,
                 waveform: [0.0; WAVEFORM_BARS],
+                spectrum: [0.0; SPECTRUM_BARS],
             };
         }
 
-        // True pure bypass: leaves audio completely untouched for honest A/B comparison
         let mut denoise_reduction_db = 0.0_f32;
         let mut clipping = false;
 
@@ -117,7 +131,16 @@ impl SignalChain {
                 denoise_reduction_db = (post_rms_db - pre_rms_db).min(0.0);
             }
 
-            // 4. Optional Noise Gate
+            // 4. EasyEffects-inspired Soft Downward Expander
+            if cfg.expander_enabled {
+                for s in frame.iter_mut() {
+                    *s = self
+                        .expander
+                        .process(*s, cfg.expander_threshold_db, cfg.expander_ratio);
+                }
+            }
+
+            // 5. Optional Hard Noise Gate
             if cfg.gate_enabled {
                 for s in frame.iter_mut() {
                     *s = self.gate.process(
@@ -129,7 +152,16 @@ impl SignalChain {
                 }
             }
 
-            // 5. 4-Band Voice EQ
+            // 6. EasyEffects-inspired Split-Band De-esser
+            if cfg.deesser_enabled {
+                for s in frame.iter_mut() {
+                    *s = self
+                        .deesser
+                        .process(*s, cfg.deesser_threshold_db, cfg.deesser_amount);
+                }
+            }
+
+            // 7. 4-Band Voice EQ
             if cfg.eq_enabled {
                 self.eq.update(
                     cfg.eq_low_db,
@@ -142,7 +174,7 @@ impl SignalChain {
                 }
             }
 
-            // 6. Broadcast Compressor (independent of final limiter)
+            // 8. Broadcast Compressor
             if cfg.comp_enabled {
                 for s in frame.iter_mut() {
                     *s = self.comp.process(
@@ -154,10 +186,9 @@ impl SignalChain {
                 }
             }
 
-            // 7. Smoothed Output Gain + TRUE Final-Stage Brickwall Limiter
+            // 9. Smoothed Output Gain + TRUE Look-Ahead Brickwall Limiter (5 ms)
             let target_out = db_to_linear(cfg.output_gain_db);
             let out_step = (target_out - self.smoothed_out_gain) / FRAME_SIZE_SAMPLES as f32;
-            let ceiling = db_to_linear(cfg.limiter_ceiling_db);
             for s in frame.iter_mut() {
                 self.smoothed_out_gain += out_step;
                 let mut v = *s * self.smoothed_out_gain;
@@ -165,10 +196,11 @@ impl SignalChain {
                     v = 0.0;
                 }
                 if cfg.limiter_enabled {
-                    if v.abs() > ceiling {
+                    let (limited, hit) = self.limiter.process(v, cfg.limiter_ceiling_db);
+                    if hit {
                         clipping = true;
-                        v = v.clamp(-ceiling, ceiling);
                     }
+                    v = limited;
                 } else if v.abs() >= 0.995 {
                     clipping = true;
                 }
@@ -178,7 +210,7 @@ impl SignalChain {
 
         let (output_peak_db, output_rms_db) = measure_block(frame);
 
-        // Downsample 480 samples -> 32 peak bars for live GPUI waveform visualizer
+        // Live 32-bar waveform visualizer
         let mut waveform = [0.0_f32; WAVEFORM_BARS];
         let chunk = FRAME_SIZE_SAMPLES / WAVEFORM_BARS;
         for (i, dst) in waveform.iter_mut().enumerate() {
@@ -193,7 +225,9 @@ impl SignalChain {
             *dst = max_a.sqrt().clamp(0.0, 1.0);
         }
 
-        // Unclamped CPU load % so overruns >100% are accurately reported
+        // Live 32-band logarithmic FFT spectrum analyzer (80 Hz -> 16 kHz)
+        let spectrum = self.spectrum.analyze(frame);
+
         let frame_budget_us = (FRAME_SIZE_SAMPLES as f32 / self.sample_rate) * 1_000_000.0;
         let elapsed_us = start.elapsed().as_secs_f32() * 1_000_000.0;
         let cpu_load_pct = (elapsed_us / frame_budget_us * 100.0).max(0.0);
@@ -219,13 +253,23 @@ impl SignalChain {
             } else {
                 0.0
             },
+            deesser_gr_db: if cfg.deesser_enabled && !cfg.master_bypass {
+                self.deesser.last_gain_reduction_db()
+            } else {
+                0.0
+            },
+            limiter_gr_db: if cfg.limiter_enabled && !cfg.master_bypass {
+                self.limiter.last_gain_reduction_db()
+            } else {
+                0.0
+            },
             cpu_load_pct,
             clipping,
             waveform,
+            spectrum,
         }
     }
 
-    /// Reset all DSP stages including DC blocker and RNNoise neural states.
     pub fn reset(&mut self) {
         self.dc_prev_in = 0.0;
         self.dc_prev_out = 0.0;
@@ -233,9 +277,13 @@ impl SignalChain {
         self.smoothed_out_gain = 1.0;
         self.hpf.reset();
         self.denoiser.reset();
+        self.expander.reset();
         self.gate.reset();
+        self.deesser.reset();
         self.eq.reset();
         self.comp.reset();
+        self.limiter.reset();
+        self.spectrum.reset();
     }
 }
 
@@ -269,11 +317,13 @@ mod tests {
     }
 
     #[test]
-    fn limiter_enforces_ceiling_after_output_gain() {
+    fn lookahead_limiter_enforces_ceiling_after_output_gain() {
         let mut chain = SignalChain::new(TARGET_SAMPLE_RATE);
         let cfg = DspConfig {
             output_gain_db: 12.0,
-            comp_enabled: false, // Limiter must still protect output!
+            comp_enabled: false,
+            expander_enabled: false,
+            deesser_enabled: false,
             limiter_enabled: true,
             limiter_ceiling_db: -1.0,
             denoise_enabled: false,
@@ -292,6 +342,23 @@ mod tests {
             "Limiter failed! output_peak_db = {}",
             tele.output_peak_db
         );
+    }
+
+    #[test]
+    fn fft_spectrum_detects_active_tone() {
+        let mut chain = SignalChain::new(TARGET_SAMPLE_RATE);
+        let cfg = DspConfig {
+            master_bypass: true,
+            ..DspConfig::default()
+        };
+        let params = AtomicParams::from_config(&cfg);
+        let mut frame = [0.0_f32; FRAME_SIZE_SAMPLES];
+        for (i, s) in frame.iter_mut().enumerate() {
+            *s = 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
+        }
+        let tele = chain.process_frame(&mut frame, &params);
+        let max_bin = tele.spectrum.iter().copied().fold(0.0_f32, f32::max);
+        assert!(max_bin > 0.3, "Expected strong FFT peak, got {max_bin}");
     }
 
     #[test]
