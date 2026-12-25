@@ -110,8 +110,28 @@ impl AppSettings {
         }
     }
 
+    /// Resolve shared config dir accessible to BOTH the user UI and `audiodg.exe` (`LOCAL SERVICE`).
+    pub fn shared_config_dir() -> PathBuf {
+        if let Ok(pd) = std::env::var("ProgramData") {
+            PathBuf::from(pd).join("SAFI")
+        } else {
+            Self::config_dir()
+        }
+    }
+
+    pub fn shared_settings_path() -> PathBuf {
+        Self::shared_config_dir().join("settings.toml")
+    }
+
     pub fn settings_path() -> PathBuf {
-        Self::config_dir().join("settings.toml")
+        // Prefer %ProgramData%\SAFI\settings.toml when present so LOCAL SERVICE (audiodg.exe)
+        // and the desktop UI always read the exact same live config.
+        let shared = Self::shared_settings_path();
+        if shared.exists() {
+            shared
+        } else {
+            Self::config_dir().join("settings.toml")
+        }
     }
 
     pub fn presets_dir() -> PathBuf {
@@ -170,8 +190,20 @@ impl AppSettings {
 
         let body = toml::to_string_pretty(&normalized)?;
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, body)?;
+        std::fs::write(&tmp, &body)?;
         std::fs::rename(&tmp, &path)?;
+        // Best-effort mirror to %ProgramData%\SAFI\settings.toml for audiodg.exe (LOCAL SERVICE).
+        let shared = Self::shared_settings_path();
+        if shared != path {
+            if let Some(parent) = shared.parent() {
+                if std::fs::create_dir_all(parent).is_ok() {
+                    let s_tmp = shared.with_extension("toml.tmp");
+                    if std::fs::write(&s_tmp, &body).is_ok() {
+                        let _ = std::fs::rename(&s_tmp, &shared);
+                    }
+                }
+            }
+        }
         Ok(path)
     }
 }

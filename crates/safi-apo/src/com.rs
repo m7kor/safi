@@ -15,15 +15,20 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Windows `BUFFER_SILENT` flag from `audioenginebaseapo.h`.
-pub const BUFFER_SILENT: u32 = 0x0000_0001;
+/// Windows `APO_BUFFER_FLAGS` from `audioenginebaseapo.h`:
+/// - `BUFFER_INVALID = 0`
+/// - `BUFFER_VALID   = 1`
+/// - `BUFFER_SILENT  = 2`
+pub const BUFFER_INVALID: u32 = 0x0000_0000;
+pub const BUFFER_VALID: u32 = 0x0000_0001;
+pub const BUFFER_SILENT: u32 = 0x0000_0002;
 
-/// `IAudioSystemEffects` IID (`BE2F7E2E-2E05-4B43-B390-8E884E9389A9`).
+/// Official Microsoft `IAudioSystemEffects` IID (`5FA00F27-ADD6-499a-8A9D-6B98521FA75B`).
 pub const IID_ISYSTEM_EFFECTS: Guid = Guid::new(
-    0xBE2F_7E2E,
-    0x2E05,
-    0x4B43,
-    [0xB3, 0x90, 0x8E, 0x88, 0x4E, 0x93, 0x89, 0xA9],
+    0x5FA0_0F27,
+    0xADD6,
+    0x499A,
+    [0x8A, 0x9D, 0x6B, 0x98, 0x52, 0x1F, 0xA7, 0x5B],
 );
 
 /// Returned by `IsInputFormatSupported` / `IsOutputFormatSupported` for incompatible formats.
@@ -423,9 +428,8 @@ unsafe extern "system" fn apo_get_latency(_t: *mut c_void, p_time: *mut i64) -> 
     if p_time.is_null() {
         return E_POINTER;
     }
-    // Report a constant worst-case latency (10 ms FIFO + 5 ms look-ahead limiter = 15 ms)
-    // so Windows' cached endpoint synchronization remains valid even if the user toggles the limiter.
-    *p_time = 15_i64 * 10_000;
+    // Honest worst-case latency: 10 ms FIFO + 10 ms RNNoise (or 20 ms Ultra 2x) + 5 ms limiter = 35 ms.
+    *p_time = 35_i64 * 10_000;
     S_OK
 }
 unsafe extern "system" fn apo_get_reg_props(_t: *mut c_void, pp: *mut *mut c_void) -> i32 {
@@ -486,6 +490,9 @@ unsafe extern "system" fn apo_is_fmt(
         return APOERR_FORMAT_NOT_SUPPORTED;
     }
     if is_supported_mono_f32_48k_ptr(fmt_ptr) {
+        // COM ownership contract: caller MUST Release the returned IAudioMediaType*,
+        // so returning `req` requires calling AddRef() to prevent use-after-free.
+        (mt_vtbl.add_ref)(req);
         *out = req;
         S_OK
     } else {
@@ -549,8 +556,9 @@ unsafe extern "system" fn rt_process(
     let in_ptr = in_ref.p_buffer;
     let out_ptr = out_ref.p_buffer;
 
-    // Explicitly respect BUFFER_SILENT and null input buffer pointers per Microsoft APO contract.
-    let is_silent = (in_ref.u32_buffer_flags & BUFFER_SILENT) != 0 || in_ptr.is_null();
+    // Explicitly respect BUFFER_SILENT (= 2) and null input buffer pointers per Microsoft APO contract.
+    // BUFFER_VALID (= 1) carries real audio and must NEVER be treated as silence!
+    let is_silent = in_ref.u32_buffer_flags == BUFFER_SILENT || in_ptr.is_null();
     if is_silent {
         let dst = std::slice::from_raw_parts_mut(out_ptr, frames);
         for d in dst.iter_mut() {

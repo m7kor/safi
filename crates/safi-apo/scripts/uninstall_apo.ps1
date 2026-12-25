@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 $clsid = "{8B7E4E5A-9C12-4A4E-B71D-5AF1A0D10001}"
 $backupPath = Join-Path $env:APPDATA "SAFI\apo_backup.json"
 $audioKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio"
-$apoRegKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio\AudioProcessingObjects\$clsid"
+$apoRegKey = "HKLM:\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\$clsid"
 $clsidKey = "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid"
 $inprocKey = "$clsidKey\InprocServer32"
 

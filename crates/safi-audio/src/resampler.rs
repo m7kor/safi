@@ -94,12 +94,18 @@ impl StreamingResampler {
 
         while self.frac_pos < 1.0 {
             let phase = self.frac_pos.clamp(0.0, 1.0 - 1e-12);
-            let phase_idx = ((phase * PHASES as f64).round() as usize).min(PHASES - 1);
-            let taps = &self.coeffs[phase_idx];
+            let scaled = phase * PHASES as f64;
+            let p0 = (scaled.floor() as usize).min(PHASES - 1);
+            let frac_p = (scaled - p0 as f64) as f32;
+            let p1 = (p0 + 1).min(PHASES - 1);
+            let taps0 = &self.coeffs[p0];
+            let taps1 = &self.coeffs[p1];
             let mut acc = 0.0_f32;
             // Oldest sample is at write_pos, newest at (write_pos + TAPS - 1) % TAPS.
+            // Linearly interpolate between adjacent polyphase rows for high SNR (>70 dB).
             let mut ridx = self.write_pos;
-            for &coeff in taps.iter() {
+            for (&c0, &c1) in taps0.iter().zip(taps1.iter()) {
+                let coeff = c0 + (c1 - c0) * frac_p;
                 acc += self.ring[ridx] * coeff;
                 ridx += 1;
                 if ridx == TAPS {

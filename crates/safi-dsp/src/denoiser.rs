@@ -13,6 +13,9 @@ pub struct Denoiser {
     input_frame: [f32; FRAME_SIZE_SAMPLES],
     mid_frame: [f32; FRAME_SIZE_SAMPLES],
     output_frame: [f32; FRAME_SIZE_SAMPLES],
+    /// 1-frame (10 ms) delay line keeping the dry path phase-aligned with RNNoise's
+    /// output frame so wet/dry blending never causes comb filtering.
+    dry_delay: [f32; FRAME_SIZE_SAMPLES],
     last_vad: f32,
     vad_gain: f32,
     prev_ultra: bool,
@@ -32,6 +35,7 @@ impl Denoiser {
             input_frame: [0.0; FRAME_SIZE_SAMPLES],
             mid_frame: [0.0; FRAME_SIZE_SAMPLES],
             output_frame: [0.0; FRAME_SIZE_SAMPLES],
+            dry_delay: [0.0; FRAME_SIZE_SAMPLES],
             last_vad: 0.0,
             vad_gain: 1.0,
             prev_ultra: false,
@@ -51,6 +55,7 @@ impl Denoiser {
         self.input_frame.fill(0.0);
         self.mid_frame.fill(0.0);
         self.output_frame.fill(0.0);
+        self.dry_delay.fill(0.0);
         self.last_vad = 0.0;
         self.vad_gain = 1.0;
         self.prev_ultra = false;
@@ -77,6 +82,7 @@ impl Denoiser {
         }
         self.mid_frame.fill(0.0);
         self.output_frame.fill(0.0);
+        self.dry_delay.fill(0.0);
         self.last_vad = 0.0;
         self.vad_gain = 1.0;
     }
@@ -144,8 +150,10 @@ impl Denoiser {
 
         for (idx, sample) in samples.iter_mut().enumerate() {
             self.vad_gain += step;
+            let delayed_dry = self.dry_delay[idx];
+            self.dry_delay[idx] = *sample;
             let wet = final_buf[idx] * INV_RNNOISE_SCALE * self.vad_gain;
-            *sample = *sample * dry_mix + wet * mix;
+            *sample = delayed_dry * dry_mix + wet * mix;
         }
     }
 }

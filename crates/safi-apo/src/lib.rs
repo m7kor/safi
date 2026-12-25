@@ -203,7 +203,7 @@ mod tests {
             let apo_vtbl = &*(*(apo_ptr as *const *const IAudioProcessingObjectVtbl));
             let mut latency: i64 = 0;
             assert_eq!((apo_vtbl.get_latency)(apo_ptr, &mut latency), S_OK);
-            assert!(latency == 100_000 || latency == 150_000);
+            assert_eq!(latency, 350_000);
 
             let mut rt_ptr: *mut c_void = std::ptr::null_mut();
             assert_eq!(
@@ -337,12 +337,24 @@ mod tests {
             );
             let rt_vtbl = &*(*(rt_ptr as *const *const IAudioProcessingObjectRTVtbl));
 
-            // Identical in/out buffer pointers (true APO_FLAG_INPLACE contract).
-            let mut shared_buf = [0.2_f32; FRAME_SIZE_SAMPLES * 2];
+            // Verify official Microsoft BUFFER_VALID (1) passes audio & BUFFER_SILENT (2) outputs silence.
+            assert_eq!(com::BUFFER_INVALID, 0);
+            assert_eq!(com::BUFFER_VALID, 1);
+            assert_eq!(com::BUFFER_SILENT, 2);
+            assert_eq!(com::IID_ISYSTEM_EFFECTS.data1, 0x5FA0_0F27);
+            assert_eq!(com::IID_ISYSTEM_EFFECTS.data2, 0xADD6);
+            assert_eq!(com::IID_ISYSTEM_EFFECTS.data3, 0x499A);
+
+            // Identical in/out buffer pointers with BUFFER_VALID (1) (true APO_FLAG_INPLACE contract).
+            // Use a real 440 Hz AC sine across 4 frames so DC blocker + FIFO + RNNoise + limiter settle.
+            let mut shared_buf = [0.0_f32; FRAME_SIZE_SAMPLES * 4];
+            for (i, s) in shared_buf.iter_mut().enumerate() {
+                *s = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin();
+            }
             let mut in_prop = com::ApoConnectionProperty {
                 p_buffer: shared_buf.as_mut_ptr(),
                 u32_valid_frame_count: shared_buf.len() as u32,
-                u32_buffer_flags: 0,
+                u32_buffer_flags: com::BUFFER_VALID,
                 u32_signature: 0,
             };
             let mut out_prop = com::ApoConnectionProperty {
@@ -356,6 +368,17 @@ mod tests {
             (rt_vtbl.apo_process)(rt_ptr, 1, in_ptrs.as_ptr(), 1, out_ptrs.as_mut_ptr());
             assert!(shared_buf.iter().all(|s| s.is_finite()));
             assert_eq!(out_prop.u32_valid_frame_count, shared_buf.len() as u32);
+            assert_eq!(out_prop.u32_buffer_flags, com::BUFFER_VALID);
+            // Final frames MUST contain non-zero processed audio (regression test for BUFFER_SILENT = 1 bug).
+            let tail_peak = shared_buf[FRAME_SIZE_SAMPLES * 2..]
+                .iter()
+                .copied()
+                .map(f32::abs)
+                .fold(0.0_f32, f32::max);
+            assert!(
+                tail_peak > 0.05,
+                "BUFFER_VALID audio was wrongly silenced! tail_peak = {tail_peak}"
+            );
 
             // Reset & verify BUFFER_SILENT with null input pointer outputs valid silence.
             assert_eq!((apo_vtbl.reset)(apo_ptr), S_OK);

@@ -39,7 +39,9 @@ if ([string]::IsNullOrWhiteSpace($MicGuid)) {
 }
 
 $audioKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio"
-$apoRegKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio\AudioProcessingObjects\$clsid"
+# Official Microsoft AudioEngine APO registration path (NOT CurrentVersion\Audio!)
+$apoRegKey = "HKLM:\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\$clsid"
+$defaultProcessingMode = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"
 $clsidKey = "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid"
 $inprocKey = "$clsidKey\InprocServer32"
 $subKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\$MicGuid\FxProperties"
@@ -91,7 +93,7 @@ try {
     # 3. Allow unsigned local test APO in Windows dev mode
     Set-ItemProperty -Path $audioKey -Name "DisableProtectedAudioDG" -Value 1 -Type DWord
 
-    # 4. Attach PKEY_FX_Association + SFX_5 using SetValue right only
+    # 4. Attach PKEY_FX_Association + SFX_5 + SFX Processing Mode (Default) using SetValue right only
     $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
         $subKey,
         [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
@@ -103,6 +105,8 @@ try {
     try {
         $rk.SetValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0", $assocZero, [Microsoft.Win32.RegistryValueKind]::String)
         $rk.SetValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5", $clsid, [Microsoft.Win32.RegistryValueKind]::String)
+        # PKEY_SFX_ProcessingModes_Supported_For_Streaming = {d3993a3f-99c2-4402-b5ec-a92a0367664b},5
+        $rk.SetValue("{d3993a3f-99c2-4402-b5ec-a92a0367664b},5", [string[]]@($defaultProcessingMode), [Microsoft.Win32.RegistryValueKind]::MultiString)
     } finally {
         $rk.Close()
     }

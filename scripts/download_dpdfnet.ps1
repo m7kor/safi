@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Download and SHA-256 verify official DPDFNet ONNX models (Apache-2.0, Ceva via Fovty/HushMic v1.1.0)
   into %APPDATA%\SAFI\models\ for use with SAFI.
@@ -42,7 +42,8 @@ foreach ($File in $Files) {
         }
         Write-Host "Verified SHA-256 OK: $File" -ForegroundColor Green
     } else {
-        Write-Warning "No checksum entry found for $File in sha256sums.txt"
+        Remove-Item -Path $Dest -Force -ErrorAction SilentlyContinue
+        throw "No checksum entry found for $File in sha256sums.txt — refusing unverified model."
     }
 }
 
