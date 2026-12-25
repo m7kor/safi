@@ -78,16 +78,16 @@ pub struct IAudioMediaTypeVtbl {
 }
 
 /// Validate a `WAVEFORMATEX` pointer (and `WAVEFORMATEXTENSIBLE` extension when `wFormatTag == 0xFFFE`).
-/// Accepts **only** `Mono (1 ch), Float32 (32-bit IEEE_FLOAT), 48,000 Hz` with exact block alignment
-/// and byte rate.
+/// Accepts **Mono (1 ch) or Stereo (2 ch), Float32 (32-bit IEEE_FLOAT), 48,000 Hz** with exact
+/// block alignment, byte rate, and channel mask. Returns `Some(channels)` if supported.
 ///
 /// # Safety
 /// If `fmt_ptr` is non-null and has `w_format_tag == 0xFFFE && cb_size >= 22`, it must point to a
 /// readable `WaveFormatExtensible`.
 #[inline]
-pub unsafe fn is_supported_mono_f32_48k_ptr(fmt_ptr: *const WaveFormatEx) -> bool {
+pub unsafe fn supported_f32_48k_channels_ptr(fmt_ptr: *const WaveFormatEx) -> Option<u32> {
     if fmt_ptr.is_null() {
-        return false;
+        return None;
     }
     let fmt = *fmt_ptr;
     let tag = fmt.w_format_tag;
@@ -98,29 +98,44 @@ pub unsafe fn is_supported_mono_f32_48k_ptr(fmt_ptr: *const WaveFormatEx) -> boo
     let avg = fmt.n_avg_bytes_per_sec;
     let cb = fmt.cb_size;
 
-    if ch != 1 || sr != TARGET_SAMPLE_RATE || bits != 32 {
-        return false;
+    if (ch != 1 && ch != 2) || sr != TARGET_SAMPLE_RATE || bits != 32 {
+        return None;
     }
-    if align != 4 || avg != TARGET_SAMPLE_RATE * 4 {
-        return false;
+    let expected_align = ch * 4;
+    if align != expected_align || avg != TARGET_SAMPLE_RATE * expected_align as u32 {
+        return None;
     }
 
-    match tag {
+    let ok = match tag {
         3 => true, // WAVE_FORMAT_IEEE_FLOAT
         0xFFFE => {
             if cb < 22 {
-                return false;
+                return None;
             }
             let ext = *(fmt_ptr as *const WaveFormatExtensible);
             let valid_bits = ext.w_valid_bits_per_sample;
             let ch_mask = ext.dw_channel_mask;
             let sub = ext.sub_format;
-            // For mono (1 channel), channel mask must be 0 (unspecified) or SPEAKER_FRONT_CENTER (0x4).
-            let valid_mask = ch_mask == 0 || ch_mask == 0x4;
+            // Mono: 0 or SPEAKER_FRONT_CENTER (0x4); Stereo: 0 or SPEAKER_FRONT_LEFT|RIGHT (0x3).
+            let valid_mask = if ch == 1 {
+                ch_mask == 0 || ch_mask == 0x4
+            } else {
+                ch_mask == 0 || ch_mask == 0x3
+            };
             valid_bits == 32 && valid_mask && sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
         }
         _ => false,
-    }
+    };
+    ok.then_some(ch as u32)
+}
+
+/// Backward-compatible pointer check returning `true` for supported Mono/Stereo Float32 48 kHz.
+///
+/// # Safety
+/// Same safety contract as `supported_f32_48k_channels_ptr`.
+#[inline]
+pub unsafe fn is_supported_mono_f32_48k_ptr(fmt_ptr: *const WaveFormatEx) -> bool {
+    supported_f32_48k_channels_ptr(fmt_ptr) == Some(1)
 }
 
 /// Convenience safe helper for plain `WAVEFORMATEX` headers (`tag == 3`).
@@ -472,7 +487,7 @@ unsafe extern "system" fn apo_init(t: *mut c_void, _size: u32, _data: *const u8)
     S_OK
 }
 unsafe extern "system" fn apo_is_fmt(
-    _t: *mut c_void,
+    t: *mut c_void,
     _opp: *mut c_void,
     req: *mut c_void,
     out: *mut *mut c_void,
@@ -489,7 +504,8 @@ unsafe extern "system" fn apo_is_fmt(
     if fmt_ptr.is_null() {
         return APOERR_FORMAT_NOT_SUPPORTED;
     }
-    if is_supported_mono_f32_48k_ptr(fmt_ptr) {
+    if let Some(ch) = supported_f32_48k_channels_ptr(fmt_ptr) {
+        (*(t as *mut SafiApoComObject)).channels = ch;
         // COM ownership contract: caller MUST Release the returned IAudioMediaType*,
         // so returning `req` requires calling AddRef() to prevent use-after-free.
         (mt_vtbl.add_ref)(req);
@@ -553,6 +569,7 @@ unsafe extern "system" fn rt_process(
     }
 
     let o = SafiApoComObject::from_rt(t);
+    let ch = (o.channels as usize).clamp(1, 2);
     let in_ptr = in_ref.p_buffer;
     let out_ptr = out_ref.p_buffer;
 
@@ -560,8 +577,9 @@ unsafe extern "system" fn rt_process(
     // BUFFER_VALID (= 1) carries real audio and must NEVER be treated as silence!
     let is_silent = in_ref.u32_buffer_flags == BUFFER_SILENT || in_ptr.is_null();
     if is_silent {
-        let dst = std::slice::from_raw_parts_mut(out_ptr, frames);
-        for d in dst.iter_mut() {
+        let total_samples = frames.saturating_mul(ch);
+        let dst = std::slice::from_raw_parts_mut(out_ptr, total_samples);
+        for frame in dst.chunks_mut(ch) {
             let out_sample = o.out_buf[o.pos];
             o.in_buf[o.pos] = 0.0;
             o.pos += 1;
@@ -570,13 +588,15 @@ unsafe extern "system" fn rt_process(
                 let _ = o.chain.process_frame(&mut o.out_buf, &o.params);
                 o.pos = 0;
             }
-            *d = out_sample;
+            for s in frame.iter_mut() {
+                *s = out_sample;
+            }
         }
         out_ref.u32_valid_frame_count = in_ref.u32_valid_frame_count;
         out_ref.u32_buffer_flags = if dst.iter().all(|&s| s.abs() < 1e-6) {
             BUFFER_SILENT
         } else {
-            0
+            BUFFER_VALID
         };
         return;
     }
@@ -585,12 +605,17 @@ unsafe extern "system" fn rt_process(
     // when Windows passes identical pointers under APO_FLAG_INPLACE.
     let in_addr = in_ptr as usize;
     let out_addr = out_ptr as usize;
-    let byte_len = frames.saturating_mul(std::mem::size_of::<f32>());
+    let total_samples = frames.saturating_mul(ch);
+    let byte_len = total_samples.saturating_mul(std::mem::size_of::<f32>());
 
     if in_ptr == out_ptr {
-        let buf = std::slice::from_raw_parts_mut(out_ptr, frames);
-        for s in buf.iter_mut() {
-            let sample = *s;
+        let buf = std::slice::from_raw_parts_mut(out_ptr, total_samples);
+        for frame in buf.chunks_mut(ch) {
+            let sample = if ch == 2 {
+                0.5 * (frame[0] + frame[1])
+            } else {
+                frame[0]
+            };
             let out_sample = o.out_buf[o.pos];
             o.in_buf[o.pos] = if sample.is_finite() { sample } else { 0.0 };
             o.pos += 1;
@@ -599,23 +624,32 @@ unsafe extern "system" fn rt_process(
                 let _ = o.chain.process_frame(&mut o.out_buf, &o.params);
                 o.pos = 0;
             }
-            *s = out_sample;
+            for s in frame.iter_mut() {
+                *s = out_sample;
+            }
         }
     } else if in_addr.saturating_add(byte_len) <= out_addr
         || out_addr.saturating_add(byte_len) <= in_addr
     {
-        let src = std::slice::from_raw_parts(in_ptr, frames);
-        let dst = std::slice::from_raw_parts_mut(out_ptr, frames);
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let src = std::slice::from_raw_parts(in_ptr, total_samples);
+        let dst = std::slice::from_raw_parts_mut(out_ptr, total_samples);
+        for (out_frame, in_frame) in dst.chunks_mut(ch).zip(src.chunks(ch)) {
+            let sample = if ch == 2 {
+                0.5 * (in_frame[0] + in_frame[1])
+            } else {
+                in_frame[0]
+            };
             let out_sample = o.out_buf[o.pos];
-            o.in_buf[o.pos] = if s.is_finite() { s } else { 0.0 };
+            o.in_buf[o.pos] = if sample.is_finite() { sample } else { 0.0 };
             o.pos += 1;
             if o.pos == FRAME_SIZE_SAMPLES {
                 o.out_buf.copy_from_slice(&o.in_buf);
                 let _ = o.chain.process_frame(&mut o.out_buf, &o.params);
                 o.pos = 0;
             }
-            *d = out_sample;
+            for s in out_frame.iter_mut() {
+                *s = out_sample;
+            }
         }
     } else {
         // Microsoft's APO contract requires either identical in-place pointers or disjoint buffers.

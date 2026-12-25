@@ -424,5 +424,25 @@ mod tests {
             sub_format: com::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
         };
         assert!(!unsafe { com::is_supported_mono_f32_48k_ptr(&stereo_mask_ext.format) });
+
+        // Stereo Float32 48 kHz with valid stereo channel mask (0x3) IS now supported!
+        let valid_stereo_ext = com::WaveFormatExtensible {
+            format: com::WaveFormatEx {
+                w_format_tag: 0xFFFE,
+                n_channels: 2,
+                n_samples_per_sec: 48_000,
+                n_avg_bytes_per_sec: 48_000 * 8,
+                n_block_align: 8,
+                w_bits_per_sample: 32,
+                cb_size: 22,
+            },
+            w_valid_bits_per_sample: 32,
+            dw_channel_mask: 0x3,
+            sub_format: com::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        };
+        assert_eq!(
+            unsafe { com::supported_f32_48k_channels_ptr(&valid_stereo_ext.format) },
+            Some(2)
+        );
     }
 }
