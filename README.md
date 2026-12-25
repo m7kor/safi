@@ -82,7 +82,12 @@ cargo run -p safi-ui
 ## System-Wide Windows APO (Development / Local Testing)
 
 ```powershell
-# Install (elevated PowerShell — auto-discovers DLL & saves backup to %APPDATA%\SAFI\apo_backup.json)
+# Optional: sign safi_apo.dll with a real Authenticode certificate (for production without DisableProtectedAudioDG)
+.\scripts\sign_apo.ps1 -CertThumbprint "<CERT_THUMBPRINT>"
+# Or verify an existing signature
+.\scripts\sign_apo.ps1 -VerifyOnly
+
+# Install (elevated PowerShell — copies DLL to %ProgramFiles%\SAFI\safi_apo.dll & saves backup)
 .\crates\safi-apo\scripts\install_apo.ps1 -MicGuid "{YOUR-MIC-GUID}"
 
 # Restore & Remove (elevated PowerShell)
