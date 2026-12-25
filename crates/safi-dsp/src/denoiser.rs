@@ -15,6 +15,7 @@ pub struct Denoiser {
     output_frame: [f32; FRAME_SIZE_SAMPLES],
     last_vad: f32,
     vad_gain: f32,
+    prev_ultra: bool,
 }
 
 impl Default for Denoiser {
@@ -33,6 +34,7 @@ impl Denoiser {
             output_frame: [0.0; FRAME_SIZE_SAMPLES],
             last_vad: 0.0,
             vad_gain: 1.0,
+            prev_ultra: false,
         }
     }
 
@@ -51,11 +53,13 @@ impl Denoiser {
         self.output_frame.fill(0.0);
         self.last_vad = 0.0;
         self.vad_gain = 1.0;
+        self.prev_ultra = false;
     }
 
     /// Zero-allocation real-time reset safe inside `APOProcess` / DSP worker threads.
     /// Clears scratch buffers and flushes RNNoise overlap-add windows with silent frames
     /// without allocating or freeing any `Box<DenoiseState>`.
+    /// Only flushes `stage2` when Ultra mode was active, cutting Standard-mode reset cost in half.
     pub fn reset_rt(&mut self) {
         self.input_frame.fill(0.0);
         self.mid_frame.fill(0.0);
@@ -65,14 +69,26 @@ impl Denoiser {
             let _ = self
                 .stage1
                 .process_frame(&mut self.mid_frame, &self.input_frame);
-            let _ = self
-                .stage2
-                .process_frame(&mut self.output_frame, &self.input_frame);
+            if self.prev_ultra {
+                let _ = self
+                    .stage2
+                    .process_frame(&mut self.output_frame, &self.input_frame);
+            }
         }
         self.mid_frame.fill(0.0);
         self.output_frame.fill(0.0);
         self.last_vad = 0.0;
         self.vad_gain = 1.0;
+    }
+
+    /// Zero-allocation flush of only `stage2` when transitioning Standard -> Ultra.
+    fn reset_stage2_rt(&mut self) {
+        self.output_frame.fill(0.0);
+        let silence = [0.0_f32; FRAME_SIZE_SAMPLES];
+        for _ in 0..2 {
+            let _ = self.stage2.process_frame(&mut self.output_frame, &silence);
+        }
+        self.output_frame.fill(0.0);
     }
 
     /// Process exactly 480 samples in place with configurable wet/dry strength (0.0..=1.0),
@@ -95,6 +111,12 @@ impl Denoiser {
         let vad1 = self
             .stage1
             .process_frame(&mut self.mid_frame, &self.input_frame);
+
+        if ultra && !self.prev_ultra {
+            // Drain stale neural state from any previous Ultra session without allocating.
+            self.reset_stage2_rt();
+        }
+        self.prev_ultra = ultra;
 
         let (final_buf, vad) = if ultra {
             let vad2 = self
@@ -125,5 +147,50 @@ impl Denoiser {
             let wet = final_buf[idx] * INV_RNNOISE_SCALE * self.vad_gain;
             *sample = *sample * dry_mix + wet * mix;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_standard_and_ultra_stays_clean_and_finite() {
+        let mut d = Denoiser::new();
+        let mut frame = [0.0_f32; FRAME_SIZE_SAMPLES];
+        for (i, s) in frame.iter_mut().enumerate() {
+            *s = 0.3 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin();
+        }
+        d.process_frame(&mut frame, 0.9, 0.5, true);
+        assert!(frame.iter().all(|s| s.is_finite()));
+
+        let mut silent = [0.0_f32; FRAME_SIZE_SAMPLES];
+        d.process_frame(&mut silent, 0.9, 0.5, false);
+        assert!(silent.iter().all(|s| s.is_finite()));
+
+        // Re-entering Ultra triggers zero-alloc stage2 flush and must stay clean.
+        let mut reenter = [0.0_f32; FRAME_SIZE_SAMPLES];
+        d.process_frame(&mut reenter, 0.9, 0.5, true);
+        let peak = reenter.iter().copied().map(f32::abs).fold(0.0, f32::max);
+        assert!(reenter.iter().all(|s| s.is_finite()));
+        assert!(
+            peak < 0.02,
+            "Stale energy leaked when re-entering Ultra: {peak}"
+        );
+    }
+
+    #[test]
+    fn reset_rt_drains_signal_cleanly_without_reallocation() {
+        let mut d = Denoiser::new();
+        let mut loud = [0.0_f32; FRAME_SIZE_SAMPLES];
+        for (i, s) in loud.iter_mut().enumerate() {
+            *s = 0.5 * (2.0 * std::f32::consts::PI * 500.0 * i as f32 / 48_000.0).sin();
+        }
+        d.process_frame(&mut loud, 1.0, 0.5, false);
+        d.reset_rt();
+        let mut silence = [0.0_f32; FRAME_SIZE_SAMPLES];
+        d.process_frame(&mut silence, 1.0, 0.5, false);
+        let peak = silence.iter().copied().map(f32::abs).fold(0.0, f32::max);
+        assert!(peak < 0.02, "Signal leaked after reset_rt: {peak}");
     }
 }

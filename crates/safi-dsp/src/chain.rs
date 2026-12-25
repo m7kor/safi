@@ -583,4 +583,46 @@ mod tests {
             "Pre-mute audio leaked after unmute: {max_leak}"
         );
     }
+
+    #[test]
+    fn unmuting_with_denoiser_enabled_stays_clean() {
+        let mut chain = SignalChain::new(TARGET_SAMPLE_RATE);
+        let active_cfg = DspConfig {
+            denoise_enabled: true,
+            denoise_ultra: true,
+            limiter_enabled: true,
+            muted: false,
+            ..DspConfig::default()
+        };
+        let muted_cfg = DspConfig {
+            muted: true,
+            ..active_cfg.clone()
+        };
+        let params = AtomicParams::from_config(&active_cfg);
+
+        let mut speech_like = [0.0_f32; FRAME_SIZE_SAMPLES];
+        for (i, s) in speech_like.iter_mut().enumerate() {
+            *s = 0.4 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48_000.0).sin();
+        }
+        let _ = chain.process_frame(&mut speech_like, &params);
+
+        params.apply_config(&muted_cfg);
+        let mut muted_frame = [0.3_f32; FRAME_SIZE_SAMPLES];
+        let _ = chain.process_frame(&mut muted_frame, &params);
+        assert!(muted_frame.iter().all(|&s| s == 0.0));
+
+        params.apply_config(&active_cfg);
+        let mut after_unmute = [0.0_f32; FRAME_SIZE_SAMPLES];
+        let _ = chain.process_frame(&mut after_unmute, &params);
+        let max_leak = after_unmute
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0, f32::max);
+        assert!(after_unmute.iter().all(|s| s.is_finite()));
+        assert!(
+            max_leak < 0.01,
+            "Pre-mute audio leaked through denoiser after unmute: {max_leak}"
+        );
+    }
 }

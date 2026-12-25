@@ -178,6 +178,10 @@ pub const CLASS_E_CLASSNOTAVAILABLE: i32 = 0x8004_0111_u32 as i32;
 /// Global count of live COM objects and server locks (for `DllCanUnloadNow`).
 pub static DLL_OBJECT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Diagnostic counter incremented whenever Windows passes an unsupported partially overlapping buffer.
+pub static REJECTED_OVERLAP_BUFFERS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Guid {
@@ -608,6 +612,7 @@ unsafe extern "system" fn rt_process(
     } else {
         // Microsoft's APO contract requires either identical in-place pointers or disjoint buffers.
         // Refuse partially overlapping ranges safely instead of risking overwriting unread input.
+        REJECTED_OVERLAP_BUFFERS.fetch_add(1, Ordering::Relaxed);
         out_ref.u32_valid_frame_count = 0;
         out_ref.u32_buffer_flags = BUFFER_SILENT;
         return;

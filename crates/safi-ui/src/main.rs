@@ -1236,12 +1236,16 @@ impl SafiApp {
                                         "MIC TEST (A/B)"
                                     }),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_secondary)
-                                    .child(format!("{:.1} / 15s", rec.recorded_secs)),
-                            ),
+                            .child(div().text_xs().text_color(t.text_secondary).child(
+                                if rec.dropped_frames > 0 {
+                                    format!(
+                                        "{:.1} / 15s · {} drop",
+                                        rec.recorded_secs, rec.dropped_frames
+                                    )
+                                } else {
+                                    format!("{:.1} / 15s", rec.recorded_secs)
+                                },
+                            )),
                     )
                     .child(
                         div()

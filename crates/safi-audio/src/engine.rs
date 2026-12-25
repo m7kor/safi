@@ -301,9 +301,6 @@ impl AudioEngine {
                                             }
                                         };
                                         out_rs.process_sample(sample, |y| pending.push(y));
-                                        if out_cons.is_empty() && pending.is_empty() {
-                                            pending.push(0.0);
-                                        }
                                     }
                                     let out_s = pending.remove(0);
                                     for ch in frame.iter_mut() {
@@ -332,9 +329,6 @@ impl AudioEngine {
                                             }
                                         };
                                         out_rs.process_sample(sample, |y| pending.push(y));
-                                        if out_cons.is_empty() && pending.is_empty() {
-                                            pending.push(0.0);
-                                        }
                                     }
                                     let out_s = pending.remove(0);
                                     let s16 = (out_s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
@@ -364,9 +358,6 @@ impl AudioEngine {
                                             }
                                         };
                                         out_rs.process_sample(sample, |y| pending.push(y));
-                                        if out_cons.is_empty() && pending.is_empty() {
-                                            pending.push(0.0);
-                                        }
                                     }
                                     let out_s = pending.remove(0);
                                     let s32 = (out_s.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;

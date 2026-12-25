@@ -1,6 +1,6 @@
 use std::f64::consts::PI;
 
-const TAPS: usize = 16;
+const TAPS: usize = 32;
 const HALF_TAPS: usize = TAPS / 2;
 const PHASES: usize = 64;
 
@@ -93,7 +93,8 @@ impl StreamingResampler {
         self.primed = self.primed.saturating_add(1);
 
         while self.frac_pos < 1.0 {
-            let phase_idx = ((self.frac_pos * PHASES as f64).round() as usize).min(PHASES - 1);
+            let phase = self.frac_pos.clamp(0.0, 1.0 - 1e-12);
+            let phase_idx = ((phase * PHASES as f64).round() as usize).min(PHASES - 1);
             let taps = &self.coeffs[phase_idx];
             let mut acc = 0.0_f32;
             // Oldest sample is at write_pos, newest at (write_pos + TAPS - 1) % TAPS.
@@ -109,6 +110,16 @@ impl StreamingResampler {
             self.frac_pos += self.ratio;
         }
         self.frac_pos -= 1.0;
+    }
+
+    /// Flush remaining FIR group-delay tail samples by feeding zeros.
+    pub fn flush(&mut self, mut emit: impl FnMut(f32)) {
+        if self.is_passthrough() {
+            return;
+        }
+        for _ in 0..HALF_TAPS {
+            self.process_sample(0.0, &mut emit);
+        }
     }
 }
 
@@ -173,9 +184,54 @@ mod tests {
             .map(f32::abs)
             .fold(0.0_f32, f32::max);
         assert!(
-            peak_out < 0.08,
-            "Ultrasonic 30 kHz tone aliased too strongly! peak_out = {peak_out}"
+            peak_out < 0.025,
+            "Ultrasonic 30 kHz tone aliased too strongly! peak_out = {peak_out} (target < -32 dB)"
         );
+    }
+
+    #[test]
+    fn stopband_sweep_attenuates_high_frequencies() {
+        for &freq in &[28_000.0_f32, 32_000.0, 36_000.0] {
+            let input: Vec<f32> = (0..4800)
+                .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / 96_000.0).sin())
+                .collect();
+            let output = resample_buffer(&input, 96_000, 48_000);
+            let peak = output[64..]
+                .iter()
+                .copied()
+                .map(f32::abs)
+                .fold(0.0_f32, f32::max);
+            assert!(
+                peak < 0.04,
+                "Stopband leakage at {freq} Hz too high: peak = {peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_processing_preserves_phase_continuity() {
+        let input: Vec<f32> = (0..2400)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 1_000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let whole = resample_buffer(&input, 48_000, 44_100);
+
+        let mut rs = StreamingResampler::new(48_000, 44_100);
+        let mut chunked = Vec::with_capacity(whole.len());
+        let mut idx = 0;
+        let sizes = [1, 7, 13, 64, 127, 256, 333];
+        let mut s_i = 0;
+        while idx < input.len() {
+            let end = (idx + sizes[s_i % sizes.len()]).min(input.len());
+            for &x in &input[idx..end] {
+                rs.process_sample(x, |y| chunked.push(y));
+            }
+            idx = end;
+            s_i += 1;
+        }
+        assert_eq!(whole.len(), chunked.len());
+        for (a, b) in whole.iter().zip(chunked.iter()) {
+            assert!((a - b).abs() < 1e-6, "Phase discontinuity: {a} vs {b}");
+        }
     }
 
     #[test]
