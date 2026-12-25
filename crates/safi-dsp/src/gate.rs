@@ -1,8 +1,11 @@
 use safi_core::db_to_linear;
 
-/// Smooth envelope-follower noise gate with hysteresis and hold.
+/// Smooth envelope-follower noise gate with sample-rate-derived coefficients,
+/// 6 dB hysteresis, and 180 ms hold time to prevent syllable chopping.
 pub struct NoiseGate {
     sample_rate: f32,
+    env_attack_coeff: f32,
+    env_release_coeff: f32,
     envelope: f32,
     gain: f32,
     hold_counter: usize,
@@ -12,12 +15,16 @@ pub struct NoiseGate {
 
 impl NoiseGate {
     pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(1.0);
         Self {
-            sample_rate,
+            sample_rate: sr,
+            // 1.5 ms fast detector attack, 45 ms smooth detector release derived from sample rate
+            env_attack_coeff: 1.0 - (-1.0 / (0.0015 * sr)).exp(),
+            env_release_coeff: 1.0 - (-1.0 / (0.045 * sr)).exp(),
             envelope: 0.0,
             gain: 0.0,
             hold_counter: 0,
-            hold_samples: (sample_rate * 0.18) as usize, // 180 ms hold prevents syllable chopping
+            hold_samples: (sr * 0.18) as usize,
             open: false,
         }
     }
@@ -36,10 +43,14 @@ impl NoiseGate {
         release_ms: f32,
     ) -> f32 {
         let open_thresh = db_to_linear(threshold_db);
-        let close_thresh = db_to_linear(threshold_db - 6.0); // 6 dB hysteresis keeps soft endings smooth
+        let close_thresh = db_to_linear(threshold_db - 6.0);
 
         let abs = sample.abs();
-        let env_coeff = if abs > self.envelope { 0.35 } else { 0.002 };
+        let env_coeff = if abs > self.envelope {
+            self.env_attack_coeff
+        } else {
+            self.env_release_coeff
+        };
         self.envelope += (abs - self.envelope) * env_coeff;
 
         if self.envelope >= open_thresh {

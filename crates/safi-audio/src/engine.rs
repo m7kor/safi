@@ -1,17 +1,18 @@
 use crate::recorder::MicTestRecorder;
+use crate::resampler::{resample_buffer, StreamingResampler};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
-use safi_core::{AtomicParams, AtomicTelemetry, FRAME_SIZE_SAMPLES, TARGET_SAMPLE_RATE};
+use safi_core::{
+    AtomicParams, AtomicTelemetry, LatencyMode, FRAME_SIZE_SAMPLES, TARGET_SAMPLE_RATE,
+};
 use safi_dsp::SignalChain;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
-const RING_CAPACITY: usize = FRAME_SIZE_SAMPLES * 64; // ~640 ms jitter headroom
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -30,13 +31,15 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-/// Real-time lock-free audio engine bridging WASAPI callbacks, `safi_dsp::SignalChain`,
-/// and the dual Dry/Wet studio Mic Test recorder & playback deck.
+/// Real-time lock-free audio engine bridging WASAPI callbacks, sample-rate resampling,
+/// `safi_dsp::SignalChain`, and the dual Dry/Wet studio Mic Test recorder & playback deck.
 pub struct AudioEngine {
     params: Arc<AtomicParams>,
     telemetry: Arc<AtomicTelemetry>,
     recorder: Arc<MicTestRecorder>,
     running: Arc<AtomicBool>,
+    dropped_input_samples: Arc<AtomicU64>,
+    output_underruns: Arc<AtomicU64>,
     input_stream: Option<Stream>,
     output_stream: Option<Stream>,
     playback_stream: Option<Stream>,
@@ -57,6 +60,8 @@ impl AudioEngine {
             telemetry,
             recorder,
             running: Arc::new(AtomicBool::new(false)),
+            dropped_input_samples: Arc::new(AtomicU64::new(0)),
+            output_underruns: Arc::new(AtomicU64::new(0)),
             input_stream: None,
             output_stream: None,
             playback_stream: None,
@@ -75,6 +80,14 @@ impl AudioEngine {
         self.active_sample_rate
     }
 
+    pub fn dropped_input_samples(&self) -> u64 {
+        self.dropped_input_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn output_underruns(&self) -> u64 {
+        self.output_underruns.load(Ordering::Relaxed)
+    }
+
     pub fn active_input_name(&self) -> Option<&str> {
         self.active_input_name.as_deref()
     }
@@ -83,14 +96,18 @@ impl AudioEngine {
         self.active_output_name.as_deref()
     }
 
-    /// Start capturing from `input_name` (or system default) and optionally monitoring to `output_name`.
+    /// Start capturing from `input_name` (resampling to 48 kHz internally if needed)
+    /// and optionally monitoring to `output_name` with the chosen `LatencyMode`.
     pub fn start(
         &mut self,
         input_name: Option<&str>,
         output_name: Option<&str>,
         monitor_enabled: bool,
+        latency_mode: LatencyMode,
     ) -> Result<(), EngineError> {
         self.stop();
+        self.dropped_input_samples.store(0, Ordering::Relaxed);
+        self.output_underruns.store(0, Ordering::Relaxed);
 
         let host = cpal::default_host();
 
@@ -98,7 +115,11 @@ impl AudioEngine {
             Some(target) => host
                 .input_devices()
                 .map_err(|e| EngineError::StreamError(e.to_string()))?
-                .find(|d| d.description().map(|desc| desc.name() == target).unwrap_or(false))
+                .find(|d| {
+                    d.description()
+                        .map(|desc| desc.name() == target)
+                        .unwrap_or(false)
+                })
                 .ok_or_else(|| EngineError::DeviceNotFound(target.to_string()))?,
             None => host
                 .default_input_device()
@@ -118,62 +139,108 @@ impl AudioEngine {
         let in_format = default_in_cfg.sample_format();
         let in_config: StreamConfig = default_in_cfg.into();
 
-        self.recorder.set_sample_rate(in_sr);
+        // Internal DSP + recorder always run at 48,000 Hz cleanly
+        self.recorder.set_sample_rate(TARGET_SAMPLE_RATE);
 
-        let in_rb = HeapRb::<f32>::new(RING_CAPACITY);
+        let ring_capacity = FRAME_SIZE_SAMPLES * latency_mode.ring_capacity_frames();
+        let prefill_samples = FRAME_SIZE_SAMPLES * latency_mode.prefill_frames();
+        let poll_sleep = latency_mode.poll_sleep();
+
+        let in_rb = HeapRb::<f32>::new(ring_capacity);
         let (mut in_prod, mut in_cons) = in_rb.split();
 
-        let out_rb = HeapRb::<f32>::new(RING_CAPACITY);
+        let out_rb = HeapRb::<f32>::new(ring_capacity);
         let (mut out_prod, mut out_cons) = out_rb.split();
-
-        // Pre-fill 2 silent frames (20 ms) to prevent initial WASAPI output starvation/crackles.
-        for _ in 0..(FRAME_SIZE_SAMPLES * 2) {
+        for _ in 0..prefill_samples {
             let _ = out_prod.try_push(0.0);
         }
 
         let start_time = Instant::now();
-        let err_start_f32 = start_time;
-        let err_start_i16 = start_time;
+        let dropped_f32 = Arc::clone(&self.dropped_input_samples);
+        let dropped_i16 = Arc::clone(&self.dropped_input_samples);
+        let dropped_i32 = Arc::clone(&self.dropped_input_samples);
 
         let input_stream = match in_format {
-            SampleFormat::F32 => in_device
-                .build_input_stream(
-                    in_config,
-                    move |data: &[f32], _| {
-                        for frame in data.chunks(in_channels.max(1)) {
-                            let mono = frame.iter().copied().sum::<f32>() / frame.len() as f32;
-                            let _ = in_prod.try_push(mono);
-                        }
-                    },
-                    move |err| {
-                        if err_start_f32.elapsed() > Duration::from_millis(300) {
-                            tracing::error!("Input stream error: {err}");
-                        }
-                    },
-                    None,
-                )
-                .map_err(|e| EngineError::StreamError(e.to_string()))?,
-            SampleFormat::I16 => in_device
-                .build_input_stream(
-                    in_config,
-                    move |data: &[i16], _| {
-                        for frame in data.chunks(in_channels.max(1)) {
-                            let mono = frame
-                                .iter()
-                                .map(|&s| s as f32 / i16::MAX as f32)
-                                .sum::<f32>()
-                                / frame.len() as f32;
-                            let _ = in_prod.try_push(mono);
-                        }
-                    },
-                    move |err| {
-                        if err_start_i16.elapsed() > Duration::from_millis(300) {
-                            tracing::error!("Input stream error: {err}");
-                        }
-                    },
-                    None,
-                )
-                .map_err(|e| EngineError::StreamError(e.to_string()))?,
+            SampleFormat::F32 => {
+                let mut rs = StreamingResampler::new(in_sr, TARGET_SAMPLE_RATE);
+                in_device
+                    .build_input_stream(
+                        in_config,
+                        move |data: &[f32], _| {
+                            for frame in data.chunks(in_channels.max(1)) {
+                                let mono = frame.iter().copied().sum::<f32>() / frame.len() as f32;
+                                rs.process_sample(mono, |s| {
+                                    if in_prod.try_push(s).is_err() {
+                                        dropped_f32.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                });
+                            }
+                        },
+                        move |err| {
+                            if start_time.elapsed() > Duration::from_millis(300) {
+                                tracing::error!("Input stream error: {err}");
+                            }
+                        },
+                        None,
+                    )
+                    .map_err(|e| EngineError::StreamError(e.to_string()))?
+            }
+            SampleFormat::I16 => {
+                let mut rs = StreamingResampler::new(in_sr, TARGET_SAMPLE_RATE);
+                in_device
+                    .build_input_stream(
+                        in_config,
+                        move |data: &[i16], _| {
+                            for frame in data.chunks(in_channels.max(1)) {
+                                let mono = frame
+                                    .iter()
+                                    .map(|&s| s as f32 / i16::MAX as f32)
+                                    .sum::<f32>()
+                                    / frame.len() as f32;
+                                rs.process_sample(mono, |s| {
+                                    if in_prod.try_push(s).is_err() {
+                                        dropped_i16.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                });
+                            }
+                        },
+                        move |err| {
+                            if start_time.elapsed() > Duration::from_millis(300) {
+                                tracing::error!("Input stream error: {err}");
+                            }
+                        },
+                        None,
+                    )
+                    .map_err(|e| EngineError::StreamError(e.to_string()))?
+            }
+            SampleFormat::I32 => {
+                let mut rs = StreamingResampler::new(in_sr, TARGET_SAMPLE_RATE);
+                in_device
+                    .build_input_stream(
+                        in_config,
+                        move |data: &[i32], _| {
+                            for frame in data.chunks(in_channels.max(1)) {
+                                let mono = frame
+                                    .iter()
+                                    .map(|&s| s as f32 / i32::MAX as f32)
+                                    .sum::<f32>()
+                                    / frame.len() as f32;
+                                rs.process_sample(mono, |s| {
+                                    if in_prod.try_push(s).is_err() {
+                                        dropped_i32.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                });
+                            }
+                        },
+                        move |err| {
+                            if start_time.elapsed() > Duration::from_millis(300) {
+                                tracing::error!("Input stream error: {err}");
+                            }
+                        },
+                        None,
+                    )
+                    .map_err(|e| EngineError::StreamError(e.to_string()))?
+            }
             other => {
                 return Err(EngineError::StreamError(format!(
                     "Unsupported input sample format: {other:?}"
@@ -187,7 +254,11 @@ impl AudioEngine {
                 Some(target) => host
                     .output_devices()
                     .map_err(|e| EngineError::StreamError(e.to_string()))?
-                    .find(|d| d.description().map(|desc| desc.name() == target).unwrap_or(false)),
+                    .find(|d| {
+                        d.description()
+                            .map(|desc| desc.name() == target)
+                            .unwrap_or(false)
+                    }),
                 None => host.default_output_device(),
             };
 
@@ -199,6 +270,7 @@ impl AudioEngine {
                 let out_channels = out_cfg.channels() as usize;
                 let out_format = out_cfg.sample_format();
                 let out_config: StreamConfig = out_cfg.into();
+                let underruns = Arc::clone(&self.output_underruns);
 
                 let stream = match out_format {
                     SampleFormat::F32 => dev
@@ -206,7 +278,13 @@ impl AudioEngine {
                             out_config,
                             move |data: &mut [f32], _| {
                                 for frame in data.chunks_mut(out_channels.max(1)) {
-                                    let sample = out_cons.try_pop().unwrap_or(0.0);
+                                    let sample = match out_cons.try_pop() {
+                                        Some(s) => s,
+                                        None => {
+                                            underruns.fetch_add(1, Ordering::Relaxed);
+                                            0.0
+                                        }
+                                    };
                                     for ch in frame.iter_mut() {
                                         *ch = sample;
                                     }
@@ -221,7 +299,13 @@ impl AudioEngine {
                             out_config,
                             move |data: &mut [i16], _| {
                                 for frame in data.chunks_mut(out_channels.max(1)) {
-                                    let sample = out_cons.try_pop().unwrap_or(0.0);
+                                    let sample = match out_cons.try_pop() {
+                                        Some(s) => s,
+                                        None => {
+                                            underruns.fetch_add(1, Ordering::Relaxed);
+                                            0.0
+                                        }
+                                    };
                                     let s16 = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                                     for ch in frame.iter_mut() {
                                         *ch = s16;
@@ -268,8 +352,6 @@ impl AudioEngine {
                         wet_frame.copy_from_slice(&dry_frame);
                         let snap = chain.process_frame(&mut wet_frame, &params);
                         telemetry.publish(snap);
-
-                        // Capture simultaneous raw & processed frames during Mic Test
                         recorder.push_frame(&dry_frame, &wet_frame);
 
                         if emit_output {
@@ -278,7 +360,7 @@ impl AudioEngine {
                             }
                         }
                     } else {
-                        thread::sleep(Duration::from_millis(1));
+                        thread::sleep(poll_sleep);
                     }
                 }
             })
@@ -299,11 +381,13 @@ impl AudioEngine {
         self.active_output_name = active_out_name;
         self.active_sample_rate = in_sr;
 
-        tracing::info!("SAFI audio engine started @ {in_sr} Hz");
+        tracing::info!(
+            "SAFI engine started (hw {in_sr} Hz -> DSP {TARGET_SAMPLE_RATE} Hz, mode={latency_mode:?})"
+        );
         Ok(())
     }
 
-    /// Play back the last recorded Mic Test (`wet = true` for processed, `false` for raw dry).
+    /// Play back the last recorded Mic Test, resampling automatically if output sample rate differs.
     pub fn play_test_take(
         &mut self,
         output_name: Option<&str>,
@@ -312,8 +396,8 @@ impl AudioEngine {
         self.stop_playback();
         self.recorder.stop_recording();
 
-        let (samples, _rec_sr) = self.recorder.clone_take(wet);
-        if samples.is_empty() {
+        let (raw_samples, rec_sr) = self.recorder.clone_take(wet);
+        if raw_samples.is_empty() {
             return Err(EngineError::StreamError(
                 "No test recording yet — press REC first".into(),
             ));
@@ -324,7 +408,11 @@ impl AudioEngine {
             Some(target) => host
                 .output_devices()
                 .map_err(|e| EngineError::StreamError(e.to_string()))?
-                .find(|d| d.description().map(|desc| desc.name() == target).unwrap_or(false))
+                .find(|d| {
+                    d.description()
+                        .map(|desc| desc.name() == target)
+                        .unwrap_or(false)
+                })
                 .or_else(|| host.default_output_device()),
             None => host.default_output_device(),
         }
@@ -334,8 +422,11 @@ impl AudioEngine {
             .default_output_config()
             .map_err(|e| EngineError::StreamError(e.to_string()))?;
         let out_channels = out_cfg.channels() as usize;
+        let out_sr = out_cfg.sample_rate();
         let out_format = out_cfg.sample_format();
         let out_config: StreamConfig = out_cfg.into();
+
+        let samples = resample_buffer(&raw_samples, rec_sr, out_sr);
 
         let cursor = Arc::new(AtomicUsize::new(0));
         let samples = Arc::new(samples);
@@ -381,7 +472,7 @@ impl AudioEngine {
                                 (s[idx].clamp(-1.0, 1.0) * i16::MAX as f32) as i16
                             } else {
                                 r.set_playing(false, wet);
-                                0
+                                0.0 as i16
                             };
                             for ch in frame.iter_mut() {
                                 *ch = val;

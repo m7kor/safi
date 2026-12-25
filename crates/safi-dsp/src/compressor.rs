@@ -1,16 +1,20 @@
 use safi_core::{db_to_linear, linear_to_db};
 
-/// Broadcast vocal compressor with soft-knee detection and brickwall output limiter.
+/// Soft-knee broadcast vocal compressor with precomputed attack/release coefficients.
+/// The brickwall output limiter is separated inside `SignalChain` as the final stage.
 pub struct CompressorLimiter {
-    sample_rate: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
     env_db: f32,
     last_gr_db: f32,
 }
 
 impl CompressorLimiter {
     pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(1.0);
         Self {
-            sample_rate,
+            attack_coeff: 1.0 - (-1.0 / (0.008 * sr)).exp(), // 8 ms
+            release_coeff: 1.0 - (-1.0 / (0.120 * sr)).exp(), // 120 ms
             env_db: -120.0,
             last_gr_db: 0.0,
         }
@@ -22,22 +26,12 @@ impl CompressorLimiter {
     }
 
     #[inline]
-    pub fn process(
-        &mut self,
-        sample: f32,
-        threshold_db: f32,
-        ratio: f32,
-        makeup_db: f32,
-        limiter_ceiling_db: f32,
-    ) -> f32 {
+    pub fn process(&mut self, sample: f32, threshold_db: f32, ratio: f32, makeup_db: f32) -> f32 {
         let level_db = linear_to_db(sample.abs());
-        let attack_coeff = 1.0 - (-1.0 / (0.008 * self.sample_rate)).exp(); // 8 ms
-        let release_coeff = 1.0 - (-1.0 / (0.120 * self.sample_rate)).exp(); // 120 ms
-
         let coeff = if level_db > self.env_db {
-            attack_coeff
+            self.attack_coeff
         } else {
-            release_coeff
+            self.release_coeff
         };
         self.env_db += (level_db - self.env_db) * coeff;
 
@@ -54,9 +48,7 @@ impl CompressorLimiter {
         };
 
         self.last_gr_db = gr_db;
-        let makeup = db_to_linear(makeup_db + gr_db);
-        let ceiling = db_to_linear(limiter_ceiling_db.clamp(-6.0, -0.1));
-        (sample * makeup).clamp(-ceiling, ceiling)
+        sample * db_to_linear(makeup_db + gr_db)
     }
 
     pub fn reset(&mut self) {

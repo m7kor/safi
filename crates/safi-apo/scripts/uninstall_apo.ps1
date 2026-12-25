@@ -1,47 +1,63 @@
 param(
-    [string]$MicGuid = "{fc7caedf-9146-470a-97db-6589e44335c2}"
+    [string]$MicGuid = ""
 )
 
 $ErrorActionPreference = "Stop"
 $clsid = "{8B7E4E5A-9C12-4A4E-B71D-5AF1A0D10001}"
 $backupPath = Join-Path $env:APPDATA "SAFI\apo_backup.json"
 $audioKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio"
-$subKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\$MicGuid\FxProperties"
+$apoRegKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio\AudioProcessingObjects\$clsid"
+$clsidKey = "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid"
 
-$origSfx = $null
-$origDg = $null
+$backup = $null
 if (Test-Path $backupPath) {
     $backup = Get-Content -Path $backupPath -Raw | ConvertFrom-Json
-    $origSfx = $backup.SFX_5
-    $origDg = $backup.DisableProtectedAudioDG
-}
-
-$rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
-    $subKey,
-    [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
-    [System.Security.AccessControl.RegistryRights]::SetValue
-)
-if ($null -ne $rk) {
-    try {
-        if ($null -ne $origSfx -and "$origSfx" -ne "") {
-            $rk.SetValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5", $origSfx, [Microsoft.Win32.RegistryValueKind]::String)
-        } else {
-            $rk.DeleteValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5", $false)
-        }
-    } finally {
-        $rk.Close()
+    if ([string]::IsNullOrWhiteSpace($MicGuid) -and $backup.MicGuid) {
+        $MicGuid = $backup.MicGuid
     }
 }
 
-if ($null -ne $origDg) {
-    Set-ItemProperty -Path $audioKey -Name "DisableProtectedAudioDG" -Value ([int]$origDg) -Type DWord
-} else {
+if (-not [string]::IsNullOrWhiteSpace($MicGuid)) {
+    $subKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\$MicGuid\FxProperties"
+    $fxKeyPath = "HKLM:\$subKey"
+    if (Test-Path $fxKeyPath) {
+        $currentSfx = (Get-ItemProperty -Path $fxKeyPath -ErrorAction SilentlyContinue).'{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5'
+        $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+            $subKey,
+            [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+            [System.Security.AccessControl.RegistryRights]::SetValue
+        )
+        if ($null -ne $rk) {
+            try {
+                if ($null -ne $backup -and $null -ne $backup.SFX_5 -and "$($backup.SFX_5)" -ne "") {
+                    $rk.SetValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5", $backup.SFX_5, [Microsoft.Win32.RegistryValueKind]::String)
+                } elseif ("$currentSfx" -eq $clsid) {
+                    # Only delete SFX_5 if it actually belongs to SAFI!
+                    $rk.DeleteValue("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5", $false)
+                }
+            } finally {
+                $rk.Close()
+            }
+        }
+    }
+}
+
+if ($null -ne $backup -and $null -ne $backup.DisableProtectedAudioDG) {
+    Set-ItemProperty -Path $audioKey -Name "DisableProtectedAudioDG" -Value ([int]$backup.DisableProtectedAudioDG) -Type DWord
+} elseif ($null -ne $backup) {
     Remove-ItemProperty -Path $audioKey -Name "DisableProtectedAudioDG" -ErrorAction SilentlyContinue
 }
 
-$clsidKey = "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid"
+if (Test-Path $apoRegKey) {
+    Remove-Item -Path $apoRegKey -Recurse -Force
+}
+
 if (Test-Path $clsidKey) {
     Remove-Item -Path $clsidKey -Recurse -Force
+}
+
+if (Test-Path $backupPath) {
+    Remove-Item -Path $backupPath -Force
 }
 
 Restart-Service -Name Audiosrv -Force

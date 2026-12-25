@@ -87,11 +87,7 @@ pub extern "C" fn safi_apo_reload_settings(handle: *mut SafiApoHandle) {
 }
 
 #[no_mangle]
-pub extern "C" fn safi_apo_process_mono(
-    handle: *mut SafiApoHandle,
-    samples: *mut f32,
-    len: usize,
-) {
+pub extern "C" fn safi_apo_process_mono(handle: *mut SafiApoHandle, samples: *mut f32, len: usize) {
     if handle.is_null() || samples.is_null() || len == 0 {
         return;
     }
@@ -144,14 +140,15 @@ pub unsafe extern "system" fn DllGetClassObject(
 
 #[no_mangle]
 pub extern "system" fn DllRegisterServer() -> i32 {
-    // Registration of HKCR\CLSID\{8B7E4E5A-...} is handled cleanly by install_apo.ps1.
-    S_OK
+    // Transactional COM + AudioEngine\AudioProcessingObjects registration is performed
+    // explicitly by install_apo.ps1 so backup/rollback metadata is always preserved.
+    com::E_NOTIMPL
 }
 
 #[no_mangle]
 pub extern "system" fn DllUnregisterServer() -> i32 {
-    // Clean removal is handled safely with backup restore by uninstall_apo.ps1.
-    S_OK
+    // Clean backup-verified removal is performed explicitly by uninstall_apo.ps1.
+    com::E_NOTIMPL
 }
 
 #[cfg(test)]
@@ -180,7 +177,8 @@ mod tests {
 
             let cf_vtbl = &*(*(cf_ptr as *const *const IClassFactoryVtbl));
             let mut apo_ptr: *mut c_void = std::ptr::null_mut();
-            let hr = (cf_vtbl.create_instance)(cf_ptr, std::ptr::null_mut(), &IID_IAPO, &mut apo_ptr);
+            let hr =
+                (cf_vtbl.create_instance)(cf_ptr, std::ptr::null_mut(), &IID_IAPO, &mut apo_ptr);
             assert_eq!(hr, S_OK);
 
             let apo_vtbl = &*(*(apo_ptr as *const *const IAudioProcessingObjectVtbl));
@@ -189,20 +187,35 @@ mod tests {
             assert_eq!(latency, 100_000);
 
             let mut rt_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!((apo_vtbl.query_interface)(apo_ptr, &IID_IAPO_RT, &mut rt_ptr), S_OK);
+            assert_eq!(
+                (apo_vtbl.query_interface)(apo_ptr, &IID_IAPO_RT, &mut rt_ptr),
+                S_OK
+            );
             let rt_vtbl = &*(*(rt_ptr as *const *const IAudioProcessingObjectRTVtbl));
             assert_eq!((rt_vtbl.calc_input_frames)(rt_ptr, 480), 480);
             (rt_vtbl.release)(rt_ptr);
 
             let mut cfg_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!((apo_vtbl.query_interface)(apo_ptr, &IID_IAPO_CONFIG, &mut cfg_ptr), S_OK);
+            assert_eq!(
+                (apo_vtbl.query_interface)(apo_ptr, &IID_IAPO_CONFIG, &mut cfg_ptr),
+                S_OK
+            );
             let cfg_vtbl = &*(*(cfg_ptr as *const *const IAudioProcessingObjectConfigVtbl));
             assert_eq!((cfg_vtbl.unlock_for_process)(cfg_ptr), S_OK);
             (cfg_vtbl.release)(cfg_ptr);
 
+            let mut sysfx_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                (apo_vtbl.query_interface)(apo_ptr, &com::IID_ISYSTEM_EFFECTS, &mut sysfx_ptr),
+                S_OK
+            );
+            let sysfx_vtbl = &*(*(sysfx_ptr as *const *const com::IAudioSystemEffectsVtbl));
+            (sysfx_vtbl.release)(sysfx_ptr);
+
             (apo_vtbl.release)(apo_ptr);
             (cf_vtbl.release)(cf_ptr);
-            assert_eq!(DllCanUnloadNow(), S_OK);
+            // Watcher thread holds 1 reference while active, so DLL stays pinned safely.
+            let _ = DllCanUnloadNow();
         }
     }
 

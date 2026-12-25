@@ -1,10 +1,21 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+/// Guard against NaN / Infinity and clamp to `[min, max]`.
+#[inline]
+pub fn sanitize_f32(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
 
 /// Plain serializable DSP configuration snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DspConfig {
-    /// Master bypass for instant A/B comparison.
+    /// True pure bypass (bypasses input/output gain and every DSP stage).
     pub master_bypass: bool,
     /// Input gain in dB (-24.0..=+24.0).
     pub input_gain_db: f32,
@@ -21,10 +32,9 @@ pub struct DspConfig {
     pub denoise_enabled: bool,
     /// Wet/dry suppression amount (0.0 = dry, 1.0 = full suppression).
     pub denoise_strength: f32,
-    /// Voice activity threshold hint (0.0..=1.0).
+    /// Voice activity attenuation threshold (0.0..=1.0).
     pub denoise_vad_threshold: f32,
     /// Cascaded 2-pass neural denoising for loud/noisy rooms.
-    #[serde(default)]
     pub denoise_ultra: bool,
 
     // Noise Gate
@@ -40,11 +50,12 @@ pub struct DspConfig {
     pub eq_presence_db: f32, // Bell ~3200 Hz
     pub eq_air_db: f32,      // High shelf ~9500 Hz
 
-    // Broadcast Compressor & Limiter
+    // Broadcast Compressor & Independent Final-Stage Limiter
     pub comp_enabled: bool,
     pub comp_threshold_db: f32,
     pub comp_ratio: f32,
     pub comp_makeup_db: f32,
+    pub limiter_enabled: bool,
     pub limiter_ceiling_db: f32,
 }
 
@@ -61,13 +72,13 @@ impl Default for DspConfig {
 
             denoise_enabled: true,
             denoise_strength: 0.90,
-            denoise_vad_threshold: 0.65,
+            denoise_vad_threshold: 0.55,
             denoise_ultra: false,
 
-            gate_enabled: true,
-            gate_threshold_db: -42.0,
-            gate_attack_ms: 4.0,
-            gate_release_ms: 140.0,
+            gate_enabled: false,
+            gate_threshold_db: -48.0,
+            gate_attack_ms: 2.0,
+            gate_release_ms: 220.0,
 
             eq_enabled: true,
             eq_low_db: 1.5,
@@ -79,8 +90,46 @@ impl Default for DspConfig {
             comp_threshold_db: -18.0,
             comp_ratio: 3.0,
             comp_makeup_db: 3.0,
+            limiter_enabled: true,
             limiter_ceiling_db: -1.0,
         }
+    }
+}
+
+impl DspConfig {
+    /// Validate, reject NaN/Infinity, and clamp every parameter to safe engineering bounds.
+    pub fn validate_and_normalize(mut self) -> Self {
+        let def = Self::default();
+        self.input_gain_db = sanitize_f32(self.input_gain_db, def.input_gain_db, -24.0, 24.0);
+        self.output_gain_db = sanitize_f32(self.output_gain_db, def.output_gain_db, -24.0, 24.0);
+
+        self.hpf_cutoff_hz = sanitize_f32(self.hpf_cutoff_hz, def.hpf_cutoff_hz, 20.0, 300.0);
+
+        self.denoise_strength = sanitize_f32(self.denoise_strength, def.denoise_strength, 0.0, 1.0);
+        self.denoise_vad_threshold = sanitize_f32(
+            self.denoise_vad_threshold,
+            def.denoise_vad_threshold,
+            0.0,
+            1.0,
+        );
+
+        self.gate_threshold_db =
+            sanitize_f32(self.gate_threshold_db, def.gate_threshold_db, -80.0, -6.0);
+        self.gate_attack_ms = sanitize_f32(self.gate_attack_ms, def.gate_attack_ms, 0.5, 50.0);
+        self.gate_release_ms = sanitize_f32(self.gate_release_ms, def.gate_release_ms, 10.0, 800.0);
+
+        self.eq_low_db = sanitize_f32(self.eq_low_db, def.eq_low_db, -12.0, 12.0);
+        self.eq_mud_db = sanitize_f32(self.eq_mud_db, def.eq_mud_db, -12.0, 12.0);
+        self.eq_presence_db = sanitize_f32(self.eq_presence_db, def.eq_presence_db, -12.0, 12.0);
+        self.eq_air_db = sanitize_f32(self.eq_air_db, def.eq_air_db, -12.0, 12.0);
+
+        self.comp_threshold_db =
+            sanitize_f32(self.comp_threshold_db, def.comp_threshold_db, -40.0, 0.0);
+        self.comp_ratio = sanitize_f32(self.comp_ratio, def.comp_ratio, 1.0, 12.0);
+        self.comp_makeup_db = sanitize_f32(self.comp_makeup_db, def.comp_makeup_db, 0.0, 18.0);
+        self.limiter_ceiling_db =
+            sanitize_f32(self.limiter_ceiling_db, def.limiter_ceiling_db, -6.0, -0.1);
+        self
     }
 }
 
@@ -94,9 +143,11 @@ fn load_f32(atom: &AtomicU32) -> f32 {
     f32::from_bits(atom.load(Ordering::Relaxed))
 }
 
-/// Lock-free atomic parameter bank shared between the GPUI UI thread
-/// and the real-time DSP audio thread (zero mutexes, zero allocations).
+/// Lock-free atomic parameter bank protected by an even/odd generation seqlock
+/// so readers (`snapshot()`) always observe a coherent configuration across preset switches.
 pub struct AtomicParams {
+    version: AtomicU64,
+
     master_bypass: AtomicBool,
     input_gain_db: AtomicU32,
     output_gain_db: AtomicU32,
@@ -125,6 +176,7 @@ pub struct AtomicParams {
     comp_threshold_db: AtomicU32,
     comp_ratio: AtomicU32,
     comp_makeup_db: AtomicU32,
+    limiter_enabled: AtomicBool,
     limiter_ceiling_db: AtomicU32,
 }
 
@@ -135,73 +187,106 @@ impl Default for AtomicParams {
 }
 
 impl AtomicParams {
+    /// Constructs a validated and normalized atomic parameter bank.
     pub fn from_config(cfg: &DspConfig) -> Self {
+        let c = cfg.clone().validate_and_normalize();
         Self {
-            master_bypass: AtomicBool::new(cfg.master_bypass),
-            input_gain_db: AtomicU32::new(cfg.input_gain_db.to_bits()),
-            output_gain_db: AtomicU32::new(cfg.output_gain_db.to_bits()),
-            muted: AtomicBool::new(cfg.muted),
+            version: AtomicU64::new(0),
+            master_bypass: AtomicBool::new(c.master_bypass),
+            input_gain_db: AtomicU32::new(c.input_gain_db.to_bits()),
+            output_gain_db: AtomicU32::new(c.output_gain_db.to_bits()),
+            muted: AtomicBool::new(c.muted),
 
-            hpf_enabled: AtomicBool::new(cfg.hpf_enabled),
-            hpf_cutoff_hz: AtomicU32::new(cfg.hpf_cutoff_hz.to_bits()),
+            hpf_enabled: AtomicBool::new(c.hpf_enabled),
+            hpf_cutoff_hz: AtomicU32::new(c.hpf_cutoff_hz.to_bits()),
 
-            denoise_enabled: AtomicBool::new(cfg.denoise_enabled),
-            denoise_strength: AtomicU32::new(cfg.denoise_strength.to_bits()),
-            denoise_vad_threshold: AtomicU32::new(cfg.denoise_vad_threshold.to_bits()),
-            denoise_ultra: AtomicBool::new(cfg.denoise_ultra),
+            denoise_enabled: AtomicBool::new(c.denoise_enabled),
+            denoise_strength: AtomicU32::new(c.denoise_strength.to_bits()),
+            denoise_vad_threshold: AtomicU32::new(c.denoise_vad_threshold.to_bits()),
+            denoise_ultra: AtomicBool::new(c.denoise_ultra),
 
-            gate_enabled: AtomicBool::new(cfg.gate_enabled),
-            gate_threshold_db: AtomicU32::new(cfg.gate_threshold_db.to_bits()),
-            gate_attack_ms: AtomicU32::new(cfg.gate_attack_ms.to_bits()),
-            gate_release_ms: AtomicU32::new(cfg.gate_release_ms.to_bits()),
+            gate_enabled: AtomicBool::new(c.gate_enabled),
+            gate_threshold_db: AtomicU32::new(c.gate_threshold_db.to_bits()),
+            gate_attack_ms: AtomicU32::new(c.gate_attack_ms.to_bits()),
+            gate_release_ms: AtomicU32::new(c.gate_release_ms.to_bits()),
 
-            eq_enabled: AtomicBool::new(cfg.eq_enabled),
-            eq_low_db: AtomicU32::new(cfg.eq_low_db.to_bits()),
-            eq_mud_db: AtomicU32::new(cfg.eq_mud_db.to_bits()),
-            eq_presence_db: AtomicU32::new(cfg.eq_presence_db.to_bits()),
-            eq_air_db: AtomicU32::new(cfg.eq_air_db.to_bits()),
+            eq_enabled: AtomicBool::new(c.eq_enabled),
+            eq_low_db: AtomicU32::new(c.eq_low_db.to_bits()),
+            eq_mud_db: AtomicU32::new(c.eq_mud_db.to_bits()),
+            eq_presence_db: AtomicU32::new(c.eq_presence_db.to_bits()),
+            eq_air_db: AtomicU32::new(c.eq_air_db.to_bits()),
 
-            comp_enabled: AtomicBool::new(cfg.comp_enabled),
-            comp_threshold_db: AtomicU32::new(cfg.comp_threshold_db.to_bits()),
-            comp_ratio: AtomicU32::new(cfg.comp_ratio.to_bits()),
-            comp_makeup_db: AtomicU32::new(cfg.comp_makeup_db.to_bits()),
-            limiter_ceiling_db: AtomicU32::new(cfg.limiter_ceiling_db.to_bits()),
+            comp_enabled: AtomicBool::new(c.comp_enabled),
+            comp_threshold_db: AtomicU32::new(c.comp_threshold_db.to_bits()),
+            comp_ratio: AtomicU32::new(c.comp_ratio.to_bits()),
+            comp_makeup_db: AtomicU32::new(c.comp_makeup_db.to_bits()),
+            limiter_enabled: AtomicBool::new(c.limiter_enabled),
+            limiter_ceiling_db: AtomicU32::new(c.limiter_ceiling_db.to_bits()),
         }
     }
 
+    /// Atomically apply an entire validated configuration using a seqlock generation bump.
     pub fn apply_config(&self, cfg: &DspConfig) {
-        self.master_bypass.store(cfg.master_bypass, Ordering::Relaxed);
-        store_f32(&self.input_gain_db, cfg.input_gain_db.clamp(-24.0, 24.0));
-        store_f32(&self.output_gain_db, cfg.output_gain_db.clamp(-24.0, 24.0));
-        self.muted.store(cfg.muted, Ordering::Relaxed);
+        let c = cfg.clone().validate_and_normalize();
+        // Enter write (odd version)
+        self.version.fetch_add(1, Ordering::AcqRel);
 
-        self.hpf_enabled.store(cfg.hpf_enabled, Ordering::Relaxed);
-        store_f32(&self.hpf_cutoff_hz, cfg.hpf_cutoff_hz.clamp(20.0, 300.0));
+        self.master_bypass.store(c.master_bypass, Ordering::Relaxed);
+        store_f32(&self.input_gain_db, c.input_gain_db);
+        store_f32(&self.output_gain_db, c.output_gain_db);
+        self.muted.store(c.muted, Ordering::Relaxed);
 
-        self.denoise_enabled.store(cfg.denoise_enabled, Ordering::Relaxed);
-        store_f32(&self.denoise_strength, cfg.denoise_strength.clamp(0.0, 1.0));
-        store_f32(&self.denoise_vad_threshold, cfg.denoise_vad_threshold.clamp(0.0, 1.0));
-        self.denoise_ultra.store(cfg.denoise_ultra, Ordering::Relaxed);
+        self.hpf_enabled.store(c.hpf_enabled, Ordering::Relaxed);
+        store_f32(&self.hpf_cutoff_hz, c.hpf_cutoff_hz);
 
-        self.gate_enabled.store(cfg.gate_enabled, Ordering::Relaxed);
-        store_f32(&self.gate_threshold_db, cfg.gate_threshold_db.clamp(-80.0, -6.0));
-        store_f32(&self.gate_attack_ms, cfg.gate_attack_ms.clamp(0.5, 50.0));
-        store_f32(&self.gate_release_ms, cfg.gate_release_ms.clamp(10.0, 800.0));
+        self.denoise_enabled
+            .store(c.denoise_enabled, Ordering::Relaxed);
+        store_f32(&self.denoise_strength, c.denoise_strength);
+        store_f32(&self.denoise_vad_threshold, c.denoise_vad_threshold);
+        self.denoise_ultra.store(c.denoise_ultra, Ordering::Relaxed);
 
-        self.eq_enabled.store(cfg.eq_enabled, Ordering::Relaxed);
-        store_f32(&self.eq_low_db, cfg.eq_low_db.clamp(-12.0, 12.0));
-        store_f32(&self.eq_mud_db, cfg.eq_mud_db.clamp(-12.0, 12.0));
-        store_f32(&self.eq_presence_db, cfg.eq_presence_db.clamp(-12.0, 12.0));
-        store_f32(&self.eq_air_db, cfg.eq_air_db.clamp(-12.0, 12.0));
+        self.gate_enabled.store(c.gate_enabled, Ordering::Relaxed);
+        store_f32(&self.gate_threshold_db, c.gate_threshold_db);
+        store_f32(&self.gate_attack_ms, c.gate_attack_ms);
+        store_f32(&self.gate_release_ms, c.gate_release_ms);
 
-        self.comp_enabled.store(cfg.comp_enabled, Ordering::Relaxed);
-        store_f32(&self.comp_threshold_db, cfg.comp_threshold_db.clamp(-40.0, 0.0));
-        store_f32(&self.comp_ratio, cfg.comp_ratio.clamp(1.0, 12.0));
-        store_f32(&self.comp_makeup_db, cfg.comp_makeup_db.clamp(0.0, 18.0));
-        store_f32(&self.limiter_ceiling_db, cfg.limiter_ceiling_db.clamp(-6.0, -0.1));
+        self.eq_enabled.store(c.eq_enabled, Ordering::Relaxed);
+        store_f32(&self.eq_low_db, c.eq_low_db);
+        store_f32(&self.eq_mud_db, c.eq_mud_db);
+        store_f32(&self.eq_presence_db, c.eq_presence_db);
+        store_f32(&self.eq_air_db, c.eq_air_db);
+
+        self.comp_enabled.store(c.comp_enabled, Ordering::Relaxed);
+        store_f32(&self.comp_threshold_db, c.comp_threshold_db);
+        store_f32(&self.comp_ratio, c.comp_ratio);
+        store_f32(&self.comp_makeup_db, c.comp_makeup_db);
+        self.limiter_enabled
+            .store(c.limiter_enabled, Ordering::Relaxed);
+        store_f32(&self.limiter_ceiling_db, c.limiter_ceiling_db);
+
+        // Exit write (even version)
+        self.version.fetch_add(1, Ordering::Release);
     }
 
+    /// Read a coherent snapshot via bounded seqlock retry (never blocks indefinitely).
     pub fn snapshot(&self) -> DspConfig {
+        for _ in 0..4 {
+            let v1 = self.version.load(Ordering::Acquire);
+            if v1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let cfg = self.read_raw();
+            let v2 = self.version.load(Ordering::Acquire);
+            if v1 == v2 {
+                return cfg;
+            }
+        }
+        self.read_raw().validate_and_normalize()
+    }
+
+    #[inline]
+    fn read_raw(&self) -> DspConfig {
         DspConfig {
             master_bypass: self.master_bypass.load(Ordering::Relaxed),
             input_gain_db: load_f32(&self.input_gain_db),
@@ -231,11 +316,11 @@ impl AtomicParams {
             comp_threshold_db: load_f32(&self.comp_threshold_db),
             comp_ratio: load_f32(&self.comp_ratio),
             comp_makeup_db: load_f32(&self.comp_makeup_db),
+            limiter_enabled: self.limiter_enabled.load(Ordering::Relaxed),
             limiter_ceiling_db: load_f32(&self.limiter_ceiling_db),
         }
     }
 
-    // Targeted setters for crisp zero-overhead UI controls
     pub fn set_master_bypass(&self, v: bool) {
         self.master_bypass.store(v, Ordering::Relaxed);
     }
@@ -243,22 +328,25 @@ impl AtomicParams {
         self.muted.store(v, Ordering::Relaxed);
     }
     pub fn set_input_gain_db(&self, v: f32) {
-        store_f32(&self.input_gain_db, v.clamp(-24.0, 24.0));
+        store_f32(&self.input_gain_db, sanitize_f32(v, 0.0, -24.0, 24.0));
     }
     pub fn set_output_gain_db(&self, v: f32) {
-        store_f32(&self.output_gain_db, v.clamp(-24.0, 24.0));
+        store_f32(&self.output_gain_db, sanitize_f32(v, 0.0, -24.0, 24.0));
     }
     pub fn set_hpf_enabled(&self, v: bool) {
         self.hpf_enabled.store(v, Ordering::Relaxed);
     }
     pub fn set_hpf_cutoff_hz(&self, v: f32) {
-        store_f32(&self.hpf_cutoff_hz, v.clamp(20.0, 300.0));
+        store_f32(&self.hpf_cutoff_hz, sanitize_f32(v, 80.0, 20.0, 300.0));
     }
     pub fn set_denoise_enabled(&self, v: bool) {
         self.denoise_enabled.store(v, Ordering::Relaxed);
     }
     pub fn set_denoise_strength(&self, v: f32) {
-        store_f32(&self.denoise_strength, v.clamp(0.0, 1.0));
+        store_f32(&self.denoise_strength, sanitize_f32(v, 0.9, 0.0, 1.0));
+    }
+    pub fn set_denoise_vad_threshold(&self, v: f32) {
+        store_f32(&self.denoise_vad_threshold, sanitize_f32(v, 0.55, 0.0, 1.0));
     }
     pub fn set_denoise_ultra(&self, v: bool) {
         self.denoise_ultra.store(v, Ordering::Relaxed);
@@ -267,39 +355,64 @@ impl AtomicParams {
         self.gate_enabled.store(v, Ordering::Relaxed);
     }
     pub fn set_gate_threshold_db(&self, v: f32) {
-        store_f32(&self.gate_threshold_db, v.clamp(-80.0, -6.0));
+        store_f32(&self.gate_threshold_db, sanitize_f32(v, -48.0, -80.0, -6.0));
     }
     pub fn set_gate_release_ms(&self, v: f32) {
-        store_f32(&self.gate_release_ms, v.clamp(10.0, 800.0));
+        store_f32(&self.gate_release_ms, sanitize_f32(v, 220.0, 10.0, 800.0));
     }
     pub fn set_eq_enabled(&self, v: bool) {
         self.eq_enabled.store(v, Ordering::Relaxed);
     }
     pub fn set_eq_low_db(&self, v: f32) {
-        store_f32(&self.eq_low_db, v.clamp(-12.0, 12.0));
+        store_f32(&self.eq_low_db, sanitize_f32(v, 0.0, -12.0, 12.0));
     }
     pub fn set_eq_mud_db(&self, v: f32) {
-        store_f32(&self.eq_mud_db, v.clamp(-12.0, 12.0));
+        store_f32(&self.eq_mud_db, sanitize_f32(v, 0.0, -12.0, 12.0));
     }
     pub fn set_eq_presence_db(&self, v: f32) {
-        store_f32(&self.eq_presence_db, v.clamp(-12.0, 12.0));
+        store_f32(&self.eq_presence_db, sanitize_f32(v, 0.0, -12.0, 12.0));
     }
     pub fn set_eq_air_db(&self, v: f32) {
-        store_f32(&self.eq_air_db, v.clamp(-12.0, 12.0));
+        store_f32(&self.eq_air_db, sanitize_f32(v, 0.0, -12.0, 12.0));
     }
     pub fn set_comp_enabled(&self, v: bool) {
         self.comp_enabled.store(v, Ordering::Relaxed);
     }
     pub fn set_comp_threshold_db(&self, v: f32) {
-        store_f32(&self.comp_threshold_db, v.clamp(-40.0, 0.0));
+        store_f32(&self.comp_threshold_db, sanitize_f32(v, -18.0, -40.0, 0.0));
     }
     pub fn set_comp_ratio(&self, v: f32) {
-        store_f32(&self.comp_ratio, v.clamp(1.0, 12.0));
+        store_f32(&self.comp_ratio, sanitize_f32(v, 3.0, 1.0, 12.0));
     }
     pub fn set_comp_makeup_db(&self, v: f32) {
-        store_f32(&self.comp_makeup_db, v.clamp(0.0, 18.0));
+        store_f32(&self.comp_makeup_db, sanitize_f32(v, 3.0, 0.0, 18.0));
+    }
+    pub fn set_limiter_enabled(&self, v: bool) {
+        self.limiter_enabled.store(v, Ordering::Relaxed);
     }
     pub fn set_limiter_ceiling_db(&self, v: f32) {
-        store_f32(&self.limiter_ceiling_db, v.clamp(-6.0, -0.1));
+        store_f32(&self.limiter_ceiling_db, sanitize_f32(v, -1.0, -6.0, -0.1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_config_sanitizes_nan_and_clamps() {
+        let bad = DspConfig {
+            input_gain_db: f32::NAN,
+            output_gain_db: 999.0,
+            hpf_cutoff_hz: f32::INFINITY,
+            limiter_ceiling_db: 5.0,
+            ..DspConfig::default()
+        };
+        let params = AtomicParams::from_config(&bad);
+        let snap = params.snapshot();
+        assert_eq!(snap.input_gain_db, 0.0);
+        assert_eq!(snap.output_gain_db, 24.0);
+        assert_eq!(snap.hpf_cutoff_hz, 80.0);
+        assert_eq!(snap.limiter_ceiling_db, -0.1);
     }
 }

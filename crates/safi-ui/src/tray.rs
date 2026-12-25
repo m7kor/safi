@@ -108,7 +108,10 @@ fn build_signal_icon() -> Icon {
             // Rounded obsidian badge background
             let dx = (x as f32 - 15.5).abs();
             let dy = (y as f32 - 15.5).abs();
-            if dx <= 14.0 && dy <= 14.0 && !(dx > 10.5 && dy > 10.5 && (dx - 10.5).hypot(dy - 10.5) > 3.5) {
+            if dx <= 14.0
+                && dy <= 14.0
+                && !(dx > 10.5 && dy > 10.5 && (dx - 10.5).hypot(dy - 10.5) > 3.5)
+            {
                 set_px(&mut rgba, x, y, 0x0E, 0x16, 0x1B, 0xFF);
             }
             // Crisp teal border ring
@@ -119,11 +122,7 @@ fn build_signal_icon() -> Icon {
     }
 
     // Minimalist 3-bar Signal Teal audio waveform emblem inside badge
-    let bars: &[(u32, u32, u32)] = &[
-        (9, 12, 20),
-        (14, 7, 25),
-        (19, 11, 21),
-    ];
+    let bars: &[(u32, u32, u32)] = &[(9, 12, 20), (14, 7, 25), (19, 11, 21)];
     for &(bx, y0, y1) in bars {
         for y in y0..=y1 {
             for x in bx..=(bx + 2) {

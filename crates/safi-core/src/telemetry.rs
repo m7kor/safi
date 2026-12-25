@@ -77,16 +77,23 @@ impl AtomicTelemetry {
 
     #[inline]
     pub fn publish(&self, s: TelemetrySnapshot) {
-        self.input_peak_db.store(s.input_peak_db.to_bits(), Ordering::Relaxed);
-        self.input_rms_db.store(s.input_rms_db.to_bits(), Ordering::Relaxed);
-        self.output_peak_db.store(s.output_peak_db.to_bits(), Ordering::Relaxed);
-        self.output_rms_db.store(s.output_rms_db.to_bits(), Ordering::Relaxed);
-        self.vad_probability.store(s.vad_probability.to_bits(), Ordering::Relaxed);
+        self.input_peak_db
+            .store(s.input_peak_db.to_bits(), Ordering::Relaxed);
+        self.input_rms_db
+            .store(s.input_rms_db.to_bits(), Ordering::Relaxed);
+        self.output_peak_db
+            .store(s.output_peak_db.to_bits(), Ordering::Relaxed);
+        self.output_rms_db
+            .store(s.output_rms_db.to_bits(), Ordering::Relaxed);
+        self.vad_probability
+            .store(s.vad_probability.to_bits(), Ordering::Relaxed);
         self.denoise_reduction_db
             .store(s.denoise_reduction_db.to_bits(), Ordering::Relaxed);
         self.gate_open.store(s.gate_open, Ordering::Relaxed);
-        self.comp_gr_db.store(s.comp_gr_db.to_bits(), Ordering::Relaxed);
-        self.cpu_load_pct.store(s.cpu_load_pct.to_bits(), Ordering::Relaxed);
+        self.comp_gr_db
+            .store(s.comp_gr_db.to_bits(), Ordering::Relaxed);
+        self.cpu_load_pct
+            .store(s.cpu_load_pct.to_bits(), Ordering::Relaxed);
         self.clipping.store(s.clipping, Ordering::Relaxed);
         for (slot, &val) in self.waveform.iter().zip(s.waveform.iter()) {
             slot.store((val.clamp(0.0, 1.0) * 255.0) as u8, Ordering::Relaxed);

@@ -5,14 +5,16 @@ use gpui::{
     div, prelude::*, px, relative, size, App, Bounds, Context, ElementId, FontWeight, QuitMode,
     SharedString, Window, WindowBounds, WindowOptions,
 };
-use safi_audio::{enumerate_devices, AudioEngine, DeviceInventory, MicTestRecorder, RecorderStatus};
+use safi_audio::{
+    enumerate_devices, AudioEngine, DeviceInventory, MicTestRecorder, RecorderStatus,
+};
 use safi_core::{
-    builtin_presets, delete_custom_preset, load_custom_presets, AccentTheme, AppSettings,
-    AtomicParams, AtomicTelemetry, DspConfig, LatencyMode, Preset, TelemetrySnapshot,
-    TARGET_SAMPLE_RATE,
+    builtin_presets, delete_custom_preset, generate_unique_preset_id, load_custom_presets,
+    AccentTheme, AppSettings, AtomicParams, AtomicTelemetry, DspConfig, LatencyMode, Preset,
+    TelemetrySnapshot, TARGET_SAMPLE_RATE,
 };
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use theme::{db_to_meter, Theme};
 use tray::{SafiTray, TrayAction};
 
@@ -58,7 +60,7 @@ struct SafiApp {
 
 impl SafiApp {
     fn new(cx: &mut Context<Self>) -> Self {
-        let mut settings = AppSettings::load();
+        let (mut settings, load_warnings) = AppSettings::load_with_warnings();
         let theme = Theme::from_accent(settings.accent_theme);
         let params = Arc::new(AtomicParams::from_config(&settings.dsp_config));
         let telemetry = Arc::new(AtomicTelemetry::new());
@@ -90,15 +92,25 @@ impl SafiApp {
                 .map(|d| d.name.clone());
         }
 
-        let notice = if settings.auto_start_engine {
+        let notice = if let Some(first_warn) = load_warnings.first() {
+            StatusNotice {
+                kind: NoticeKind::Warn,
+                text: first_warn.clone(),
+            }
+        } else if settings.auto_start_engine {
             match engine.start(
                 settings.selected_input.as_deref(),
                 settings.selected_output.as_deref(),
                 settings.monitor_enabled,
+                settings.latency_mode,
             ) {
                 Ok(()) => StatusNotice {
                     kind: NoticeKind::Info,
-                    text: format!("Live @ {} Hz · APO Sync Active", engine.active_sample_rate()),
+                    text: format!(
+                        "Live @ {} Hz ({}) · APO Sync Active",
+                        engine.active_sample_rate(),
+                        settings.latency_mode.label()
+                    ),
                 },
                 Err(err) => StatusNotice {
                     kind: NoticeKind::Error,
@@ -226,17 +238,17 @@ impl SafiApp {
                 self.settings.selected_input.as_deref(),
                 self.settings.selected_output.as_deref(),
                 self.settings.monitor_enabled,
+                self.settings.latency_mode,
             ) {
                 Ok(()) => {
                     let sr = self.engine.active_sample_rate();
-                    if sr != TARGET_SAMPLE_RATE {
-                        self.set_notice(
-                            NoticeKind::Warn,
-                            format!("Mic running @ {sr} Hz — 48000 Hz recommended for AI Denoise"),
-                        );
-                    } else {
-                        self.set_notice(NoticeKind::Info, format!("Live @ {sr} Hz · APO Sync Active"));
-                    }
+                    self.set_notice(
+                        NoticeKind::Info,
+                        format!(
+                            "Live (hw {sr} Hz → DSP 48 kHz · {})",
+                            self.settings.latency_mode.label()
+                        ),
+                    );
                 }
                 Err(err) => {
                     self.set_notice(NoticeKind::Error, format!("Audio error: {err}"));
@@ -252,6 +264,7 @@ impl SafiApp {
                 self.settings.selected_input.as_deref(),
                 self.settings.selected_output.as_deref(),
                 self.settings.monitor_enabled,
+                self.settings.latency_mode,
             ) {
                 self.set_notice(NoticeKind::Error, format!("Restart error: {err}"));
             }
@@ -264,15 +277,22 @@ impl SafiApp {
                 self.settings.selected_input.as_deref(),
                 self.settings.selected_output.as_deref(),
                 self.settings.monitor_enabled,
+                self.settings.latency_mode,
             ) {
                 self.set_notice(NoticeKind::Error, format!("Mic start failed: {err}"));
                 return;
             }
         }
         self.engine.stop_playback();
-        self.recorder.start_recording();
+        if !self.recorder.start_recording() {
+            self.set_notice(NoticeKind::Error, "Failed to reset mic test recorder");
+            return;
+        }
         self.rec_status = self.recorder.status();
-        self.set_notice(NoticeKind::Info, "Recording DRY + WET test take (max 15s)...");
+        self.set_notice(
+            NoticeKind::Info,
+            "Recording DRY + WET test take (max 15s)...",
+        );
     }
 
     fn stop_mic_test(&mut self) {
@@ -282,7 +302,10 @@ impl SafiApp {
         if self.rec_status.has_recording {
             self.set_notice(
                 NoticeKind::Info,
-                format!("Test ready ({:.1}s) — compare WET vs RAW", self.rec_status.recorded_secs),
+                format!(
+                    "Test ready ({:.1}s) — compare WET vs RAW",
+                    self.rec_status.recorded_secs
+                ),
             );
         } else {
             self.set_notice(NoticeKind::Info, "Mic test stopped");
@@ -321,18 +344,17 @@ impl SafiApp {
                 self.set_notice(NoticeKind::Info, format!("Saved WAVs to {}", dir.display()));
             }
             _ => {
-                self.set_notice(NoticeKind::Warn, "Record a mic test first before saving WAV");
+                self.set_notice(
+                    NoticeKind::Warn,
+                    "Record a mic test first before saving WAV",
+                );
             }
         }
     }
 
     fn save_custom_preset(&mut self) {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         let idx = self.custom_presets.len() + 1;
-        let id = format!("custom_{stamp}");
+        let id = generate_unique_preset_id();
         let name = format!("Custom Tone #{idx}");
         let preset = Preset {
             id: id.clone(),
@@ -560,7 +582,11 @@ impl SafiApp {
         let running = self.engine.is_running();
         let sb_w = if compact { px(180.0) } else { px(220.0) };
 
-        let nav_item = |id: &'static str, glyph: &'static str, label: &'static str, target: ActiveTab, cx: &mut Context<Self>| {
+        let nav_item = |id: &'static str,
+                        glyph: &'static str,
+                        label: &'static str,
+                        target: ActiveTab,
+                        cx: &mut Context<Self>| {
             let active = self.tab == target;
             div()
                 .id(id)
@@ -572,7 +598,11 @@ impl SafiApp {
                 .items_center()
                 .gap(px(10.0))
                 .cursor_pointer()
-                .bg(if active { t.card_elevated } else { t.sidebar_bg })
+                .bg(if active {
+                    t.card_elevated
+                } else {
+                    t.sidebar_bg
+                })
                 .border_1()
                 .border_color(if active { t.border } else { t.sidebar_bg })
                 .text_sm()
@@ -581,7 +611,11 @@ impl SafiApp {
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if active { t.text_primary } else { t.text_secondary })
+                .text_color(if active {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                })
                 .hover(|s| s.bg(t.card_bg).text_color(t.text_primary))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.tab = target;
@@ -677,8 +711,20 @@ impl SafiApp {
                                     .child("STUDIO"),
                             )
                             .child(nav_item("nav-rack", "◉", "Rack", ActiveTab::Rack, cx))
-                            .child(nav_item("nav-devices", "⇄", "Routing", ActiveTab::Devices, cx))
-                            .child(nav_item("nav-presets", "◈", "Presets", ActiveTab::Presets, cx))
+                            .child(nav_item(
+                                "nav-devices",
+                                "⇄",
+                                "Routing",
+                                ActiveTab::Devices,
+                                cx,
+                            ))
+                            .child(nav_item(
+                                "nav-presets",
+                                "◈",
+                                "Presets",
+                                ActiveTab::Presets,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .px(px(12.0))
@@ -688,7 +734,13 @@ impl SafiApp {
                                     .text_color(t.text_muted)
                                     .child("SYSTEM"),
                             )
-                            .child(nav_item("nav-settings", "⚙", "Settings", ActiveTab::Settings, cx))
+                            .child(nav_item(
+                                "nav-settings",
+                                "⚙",
+                                "Settings",
+                                ActiveTab::Settings,
+                                cx,
+                            ))
                             .child(nav_item("nav-engine", "▣", "Engine", ActiveTab::Engine, cx)),
                     ),
             )
@@ -841,7 +893,11 @@ impl SafiApp {
                             .border_color(if bypassed { t.amber } else { t.border })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if bypassed { t.accent_text } else { t.text_secondary })
+                            .text_color(if bypassed {
+                                t.accent_text
+                            } else {
+                                t.text_secondary
+                            })
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.settings.dsp_config.master_bypass =
                                     !app.settings.dsp_config.master_bypass;
@@ -910,7 +966,12 @@ impl SafiApp {
             .flex()
             .items_center()
             .justify_between()
-            .child(div().text_xs().text_color(fg).child(self.notice.text.clone()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(fg)
+                    .child(self.notice.text.clone()),
+            )
             .child(
                 div()
                     .id("dismiss-notice")
@@ -970,7 +1031,11 @@ impl SafiApp {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(if enabled { t.accent } else { t.text_muted })
+                                            .text_color(if enabled {
+                                                t.accent
+                                            } else {
+                                                t.text_muted
+                                            })
                                             .child(index),
                                     )
                                     .child(
@@ -985,12 +1050,7 @@ impl SafiApp {
                                             .child(title),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
-                                    .child(subtitle),
-                            ),
+                            .child(div().text_xs().text_color(t.text_muted).child(subtitle)),
                     )
                     .child(self.pill_switch(toggle_id, enabled, "ON", "OFF", on_toggle, cx)),
             )
@@ -1018,19 +1078,15 @@ impl SafiApp {
             .gap(px(2.0));
         for &bar in &snap.waveform {
             let h_frac = bar.max(0.08).min(1.0);
-            wave_strip = wave_strip.child(
-                div()
-                    .flex_1()
-                    .h(relative(h_frac))
-                    .rounded(px(2.0))
-                    .bg(if bar > 0.85 {
-                        t.red
-                    } else if bar > 0.15 {
-                        t.accent
-                    } else {
-                        t.control_bg
-                    }),
-            );
+            wave_strip = wave_strip.child(div().flex_1().h(relative(h_frac)).rounded(px(2.0)).bg(
+                if bar > 0.85 {
+                    t.red
+                } else if bar > 0.15 {
+                    t.accent
+                } else {
+                    t.control_bg
+                },
+            ));
         }
 
         let hero_strip = div()
@@ -1043,33 +1099,25 @@ impl SafiApp {
             .flex()
             .items_center()
             .gap(px(16.0))
-            .child(
-                div()
-                    .flex_1()
-                    .child(self.meter_bar(
-                        "INPUT",
-                        db_to_meter(snap.input_peak_db),
-                        format!("{:.1} dB", snap.input_peak_db),
-                        if snap.input_peak_db > -2.0 {
-                            t.red
-                        } else {
-                            t.accent
-                        },
-                        true,
-                    )),
-            )
+            .child(div().flex_1().child(self.meter_bar(
+                "INPUT",
+                db_to_meter(snap.input_peak_db),
+                format!("{:.1} dB", snap.input_peak_db),
+                if snap.input_peak_db > -2.0 {
+                    t.red
+                } else {
+                    t.accent
+                },
+                true,
+            )))
             .child(wave_strip)
-            .child(
-                div()
-                    .flex_1()
-                    .child(self.meter_bar(
-                        "OUTPUT",
-                        db_to_meter(snap.output_peak_db),
-                        format!("{:.1} dB", snap.output_peak_db),
-                        if snap.clipping { t.red } else { t.accent },
-                        true,
-                    )),
-            )
+            .child(div().flex_1().child(self.meter_bar(
+                "OUTPUT",
+                db_to_meter(snap.output_peak_db),
+                format!("{:.1} dB", snap.output_peak_db),
+                if snap.clipping { t.red } else { t.accent },
+                true,
+            )))
             .child(
                 div()
                     .flex()
@@ -1229,7 +1277,11 @@ impl SafiApp {
                             .border_color(t.red)
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(if rec.is_recording { t.text_primary } else { t.red })
+                            .text_color(if rec.is_recording {
+                                t.text_primary
+                            } else {
+                                t.red
+                            })
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.start_mic_test_rec();
                                 cx.notify();
@@ -1292,7 +1344,11 @@ impl SafiApp {
                             .border_color(if rec.has_recording { t.amber } else { t.border })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if rec.has_recording { t.amber } else { t.text_muted })
+                            .text_color(if rec.has_recording {
+                                t.amber
+                            } else {
+                                t.text_muted
+                            })
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.play_mic_test(false);
                                 cx.notify();
@@ -1531,13 +1587,16 @@ impl SafiApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().text_color(t.text_muted).child(
-                        if cfg.denoise_ultra {
-                            "2-Pass Cascaded"
-                        } else {
-                            "1-Pass Natural"
-                        },
-                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child(if cfg.denoise_ultra {
+                                "2-Pass Cascaded"
+                            } else {
+                                "1-Pass Natural"
+                            }),
+                    )
                     .child(self.pill_switch(
                         "toggle-denoise-ultra",
                         cfg.denoise_ultra,
@@ -1726,12 +1785,7 @@ impl SafiApp {
                 cx,
             ));
 
-        let mut root = div()
-            .w_full()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0));
+        let mut root = div().w_full().p(px(20.0)).flex().flex_col().gap(px(12.0));
 
         if let Some(sr) = self.selected_input_sr() {
             if sr != TARGET_SAMPLE_RATE {
@@ -1844,16 +1898,13 @@ impl SafiApp {
                                     .text_color(t.text_primary)
                                     .child(dev.name.clone()),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
-                                    .child(if dev.is_default {
-                                        "System Default"
-                                    } else {
-                                        "WASAPI Capture"
-                                    }),
-                            ),
+                            .child(div().text_xs().text_color(t.text_muted).child(
+                                if dev.is_default {
+                                    "System Default"
+                                } else {
+                                    "WASAPI Capture"
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -1905,16 +1956,13 @@ impl SafiApp {
                                     .text_color(t.text_primary)
                                     .child(dev.name.clone()),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_muted)
-                                    .child(if dev.is_default {
-                                        "System Default"
-                                    } else {
-                                        "Monitor Output"
-                                    }),
-                            ),
+                            .child(div().text_xs().text_color(t.text_muted).child(
+                                if dev.is_default {
+                                    "System Default"
+                                } else {
+                                    "Monitor Output"
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -2046,43 +2094,39 @@ impl SafiApp {
                         let del_id = p.id.clone();
                         let del_el_id: ElementId = format!("del-preset-{}", p.id).into();
                         el.child(
-                            div()
-                                .pt(px(4.0))
-                                .flex()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .id(del_el_id)
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .bg(t.red_dim)
-                                        .border_1()
-                                        .border_color(t.red)
-                                        .text_xs()
-                                        .text_color(t.red)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |app, _, _, cx| {
-                                            if let Err(err) = delete_custom_preset(&del_id) {
-                                                app.set_notice(
-                                                    NoticeKind::Error,
-                                                    format!("Delete failed: {err}"),
-                                                );
-                                            } else {
-                                                app.custom_presets = load_custom_presets();
-                                                if app.settings.active_preset_id == del_id {
-                                                    app.settings.active_preset_id =
-                                                        "voice_focus".into();
-                                                }
-                                                app.set_notice(
-                                                    NoticeKind::Info,
-                                                    "Deleted custom preset",
-                                                );
+                            div().pt(px(4.0)).flex().justify_end().child(
+                                div()
+                                    .id(del_el_id)
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.red_dim)
+                                    .border_1()
+                                    .border_color(t.red)
+                                    .text_xs()
+                                    .text_color(t.red)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        if let Err(err) = delete_custom_preset(&del_id) {
+                                            app.set_notice(
+                                                NoticeKind::Error,
+                                                format!("Delete failed: {err}"),
+                                            );
+                                        } else {
+                                            app.custom_presets = load_custom_presets();
+                                            if app.settings.active_preset_id == del_id {
+                                                app.settings.active_preset_id =
+                                                    "voice_focus".into();
                                             }
-                                            cx.notify();
-                                        }))
-                                        .child("Delete"),
-                                ),
+                                            app.set_notice(
+                                                NoticeKind::Info,
+                                                "Deleted custom preset",
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Delete"),
+                            ),
                         )
                     }),
             );
@@ -2170,26 +2214,27 @@ impl SafiApp {
         let t = self.theme;
         let path_str = AppSettings::settings_path().display().to_string();
 
-        let accent_btn = |id: &'static str, label: &'static str, accent: AccentTheme, cx: &mut Context<Self>| {
-            let active = self.settings.accent_theme == accent;
-            div()
-                .id(id)
-                .px(px(11.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .bg(if active { t.accent_dim } else { t.control_bg })
-                .border_1()
-                .border_color(if active { t.accent } else { t.border })
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if active { t.accent } else { t.text_secondary })
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.set_accent(accent);
-                    cx.notify();
-                }))
-                .child(label)
-        };
+        let accent_btn =
+            |id: &'static str, label: &'static str, accent: AccentTheme, cx: &mut Context<Self>| {
+                let active = self.settings.accent_theme == accent;
+                div()
+                    .id(id)
+                    .px(px(11.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .bg(if active { t.accent_dim } else { t.control_bg })
+                    .border_1()
+                    .border_color(if active { t.accent } else { t.border })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if active { t.accent } else { t.text_secondary })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.set_accent(accent);
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
 
         let lat_btn = |id: &'static str, mode: LatencyMode, cx: &mut Context<Self>| {
             let active = self.settings.latency_mode == mode;
@@ -2208,6 +2253,7 @@ impl SafiApp {
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.settings.latency_mode = mode;
                     app.persist_settings();
+                    app.restart_if_running();
                     app.set_notice(NoticeKind::Info, format!("Latency: {}", mode.label()));
                     cx.notify();
                 }))
@@ -2483,7 +2529,9 @@ impl Render for SafiApp {
                             .w_full()
                             .overflow_y_scroll()
                             .child(match self.tab {
-                                ActiveTab::Rack => self.render_rack(wide_3col, cx).into_any_element(),
+                                ActiveTab::Rack => {
+                                    self.render_rack(wide_3col, cx).into_any_element()
+                                }
                                 ActiveTab::Devices => self.render_devices(cx).into_any_element(),
                                 ActiveTab::Presets => self.render_presets(cx).into_any_element(),
                                 ActiveTab::Settings => self.render_settings(cx).into_any_element(),

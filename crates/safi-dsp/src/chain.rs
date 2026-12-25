@@ -4,15 +4,17 @@ use crate::eq::VoiceEq;
 use crate::gate::NoiseGate;
 use crate::highpass::HighPassFilter;
 use crate::meter::measure_block;
-use safi_core::{
-    db_to_linear, AtomicParams, TelemetrySnapshot, FRAME_SIZE_SAMPLES, WAVEFORM_BARS,
-};
+use safi_core::{db_to_linear, AtomicParams, TelemetrySnapshot, FRAME_SIZE_SAMPLES, WAVEFORM_BARS};
 use std::time::Instant;
 
 /// Unified, zero-allocation Pure Rust voice processing signal chain:
-/// `Input Gain -> High-Pass -> AI Denoise (nnnoiseless) -> Gate -> 4-Band EQ -> Comp/Limiter -> Output Gain`.
+/// `Sanitize -> DC Block -> Input Gain (smoothed) -> HPF -> AI Denoise (nnnoiseless) -> Gate -> 4-Band EQ -> Compressor -> Output Gain (smoothed) -> Final Brickwall Limiter`.
 pub struct SignalChain {
     sample_rate: f32,
+    dc_prev_in: f32,
+    dc_prev_out: f32,
+    smoothed_in_gain: f32,
+    smoothed_out_gain: f32,
     hpf: HighPassFilter,
     denoiser: Denoiser,
     gate: NoiseGate,
@@ -25,6 +27,10 @@ impl SignalChain {
         let sr = sample_rate as f32;
         Self {
             sample_rate: sr,
+            dc_prev_in: 0.0,
+            dc_prev_out: 0.0,
+            smoothed_in_gain: 1.0,
+            smoothed_out_gain: 1.0,
             hpf: HighPassFilter::new(sr, 80.0),
             denoiser: Denoiser::new(),
             gate: NoiseGate::new(sr),
@@ -33,8 +39,16 @@ impl SignalChain {
         }
     }
 
+    #[inline]
+    fn dc_block(&mut self, x: f32) -> f32 {
+        // 1-pole DC blocker (~10 Hz cutoff @ 48 kHz)
+        let y = x - self.dc_prev_in + 0.9985 * self.dc_prev_out;
+        self.dc_prev_in = x;
+        self.dc_prev_out = y;
+        y
+    }
+
     /// Process exactly one 480-sample mono frame (10 ms @ 48 kHz) in place.
-    /// Returns real-time telemetry for the GPUI studio console.
     pub fn process_frame(
         &mut self,
         frame: &mut [f32; FRAME_SIZE_SAMPLES],
@@ -43,11 +57,13 @@ impl SignalChain {
         let start = Instant::now();
         let cfg = params.snapshot();
 
-        // 1. Input gain & metering
-        let in_gain = db_to_linear(cfg.input_gain_db);
+        // Sanitize NaN/Infinity right at entry
         for s in frame.iter_mut() {
-            *s *= in_gain;
+            if !s.is_finite() {
+                *s = 0.0;
+            }
         }
+
         let (input_peak_db, input_rms_db) = measure_block(frame);
 
         if cfg.muted {
@@ -67,8 +83,19 @@ impl SignalChain {
             };
         }
 
+        // True pure bypass: leaves audio completely untouched for honest A/B comparison
         let mut denoise_reduction_db = 0.0_f32;
+        let mut clipping = false;
+
         if !cfg.master_bypass {
+            // 1. DC Offset Removal + Smoothed Input Gain
+            let target_in = db_to_linear(cfg.input_gain_db);
+            let in_step = (target_in - self.smoothed_in_gain) / FRAME_SIZE_SAMPLES as f32;
+            for s in frame.iter_mut() {
+                self.smoothed_in_gain += in_step;
+                *s = self.dc_block(*s) * self.smoothed_in_gain;
+            }
+
             // 2. High-pass filter
             if cfg.hpf_enabled {
                 self.hpf.update_cutoff(cfg.hpf_cutoff_hz);
@@ -77,16 +104,20 @@ impl SignalChain {
                 }
             }
 
-            // 3. AI Noise Suppressor (nnnoiseless — 1x Standard or 2x Ultra)
+            // 3. AI Noise Suppressor (nnnoiseless — 1x Standard or 2x Ultra + VAD threshold)
             if cfg.denoise_enabled {
                 let (_, pre_rms_db) = measure_block(frame);
-                self.denoiser
-                    .process_frame(frame, cfg.denoise_strength, cfg.denoise_ultra);
+                self.denoiser.process_frame(
+                    frame,
+                    cfg.denoise_strength,
+                    cfg.denoise_vad_threshold,
+                    cfg.denoise_ultra,
+                );
                 let (_, post_rms_db) = measure_block(frame);
                 denoise_reduction_db = (post_rms_db - pre_rms_db).min(0.0);
             }
 
-            // 4. Noise Gate
+            // 4. Optional Noise Gate
             if cfg.gate_enabled {
                 for s in frame.iter_mut() {
                     *s = self.gate.process(
@@ -100,14 +131,18 @@ impl SignalChain {
 
             // 5. 4-Band Voice EQ
             if cfg.eq_enabled {
-                self.eq
-                    .update(cfg.eq_low_db, cfg.eq_mud_db, cfg.eq_presence_db, cfg.eq_air_db);
+                self.eq.update(
+                    cfg.eq_low_db,
+                    cfg.eq_mud_db,
+                    cfg.eq_presence_db,
+                    cfg.eq_air_db,
+                );
                 for s in frame.iter_mut() {
                     *s = self.eq.process(*s);
                 }
             }
 
-            // 6. Broadcast Compressor & Brickwall Limiter
+            // 6. Broadcast Compressor (independent of final limiter)
             if cfg.comp_enabled {
                 for s in frame.iter_mut() {
                     *s = self.comp.process(
@@ -115,21 +150,32 @@ impl SignalChain {
                         cfg.comp_threshold_db,
                         cfg.comp_ratio,
                         cfg.comp_makeup_db,
-                        cfg.limiter_ceiling_db,
                     );
                 }
             }
-        }
 
-        // 7. Output gain & metering
-        let out_gain = db_to_linear(cfg.output_gain_db);
-        let mut clipping = false;
-        for s in frame.iter_mut() {
-            *s *= out_gain;
-            if s.abs() >= 0.995 {
-                clipping = true;
+            // 7. Smoothed Output Gain + TRUE Final-Stage Brickwall Limiter
+            let target_out = db_to_linear(cfg.output_gain_db);
+            let out_step = (target_out - self.smoothed_out_gain) / FRAME_SIZE_SAMPLES as f32;
+            let ceiling = db_to_linear(cfg.limiter_ceiling_db);
+            for s in frame.iter_mut() {
+                self.smoothed_out_gain += out_step;
+                let mut v = *s * self.smoothed_out_gain;
+                if !v.is_finite() {
+                    v = 0.0;
+                }
+                if cfg.limiter_enabled {
+                    if v.abs() > ceiling {
+                        clipping = true;
+                        v = v.clamp(-ceiling, ceiling);
+                    }
+                } else if v.abs() >= 0.995 {
+                    clipping = true;
+                }
+                *s = v;
             }
         }
+
         let (output_peak_db, output_rms_db) = measure_block(frame);
 
         // Downsample 480 samples -> 32 peak bars for live GPUI waveform visualizer
@@ -144,13 +190,13 @@ impl SignalChain {
                     max_a = a;
                 }
             }
-            // Mild visual curve so conversational levels read clearly
             *dst = max_a.sqrt().clamp(0.0, 1.0);
         }
 
+        // Unclamped CPU load % so overruns >100% are accurately reported
         let frame_budget_us = (FRAME_SIZE_SAMPLES as f32 / self.sample_rate) * 1_000_000.0;
         let elapsed_us = start.elapsed().as_secs_f32() * 1_000_000.0;
-        let cpu_load_pct = (elapsed_us / frame_budget_us * 100.0).clamp(0.0, 100.0);
+        let cpu_load_pct = (elapsed_us / frame_budget_us * 100.0).max(0.0);
 
         TelemetrySnapshot {
             input_peak_db,
@@ -179,8 +225,14 @@ impl SignalChain {
         }
     }
 
+    /// Reset all DSP stages including DC blocker and RNNoise neural states.
     pub fn reset(&mut self) {
+        self.dc_prev_in = 0.0;
+        self.dc_prev_out = 0.0;
+        self.smoothed_in_gain = 1.0;
+        self.smoothed_out_gain = 1.0;
         self.hpf.reset();
+        self.denoiser.reset();
         self.gate.reset();
         self.eq.reset();
         self.comp.reset();
@@ -217,15 +269,55 @@ mod tests {
     }
 
     #[test]
-    fn process_sine_wave_finite_and_limited() {
+    fn limiter_enforces_ceiling_after_output_gain() {
         let mut chain = SignalChain::new(TARGET_SAMPLE_RATE);
-        let params = AtomicParams::from_config(&DspConfig::default());
+        let cfg = DspConfig {
+            output_gain_db: 12.0,
+            comp_enabled: false, // Limiter must still protect output!
+            limiter_enabled: true,
+            limiter_ceiling_db: -1.0,
+            denoise_enabled: false,
+            gate_enabled: false,
+            ..DspConfig::default()
+        };
+        let params = AtomicParams::from_config(&cfg);
         let mut frame = [0.0_f32; FRAME_SIZE_SAMPLES];
         for (i, s) in frame.iter_mut().enumerate() {
-            *s = 0.8 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin();
+            *s = 0.9 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin();
         }
         let tele = chain.process_frame(&mut frame, &params);
         assert!(frame.iter().all(|s| s.is_finite()));
-        assert!(tele.cpu_load_pct >= 0.0);
+        assert!(
+            tele.output_peak_db <= -0.95,
+            "Limiter failed! output_peak_db = {}",
+            tele.output_peak_db
+        );
+    }
+
+    #[test]
+    fn master_bypass_is_truly_pure() {
+        let mut chain = SignalChain::new(TARGET_SAMPLE_RATE);
+        let cfg = DspConfig {
+            master_bypass: true,
+            input_gain_db: 12.0,
+            output_gain_db: -12.0,
+            ..DspConfig::default()
+        };
+        let params = AtomicParams::from_config(&cfg);
+        let mut frame = [0.25_f32; FRAME_SIZE_SAMPLES];
+        let original = frame;
+        let _ = chain.process_frame(&mut frame, &params);
+        assert_eq!(frame, original);
+    }
+
+    #[test]
+    fn nan_samples_are_sanitized() {
+        let mut chain = SignalChain::new(TARGET_SAMPLE_RATE);
+        let params = AtomicParams::from_config(&DspConfig::default());
+        let mut frame = [0.0_f32; FRAME_SIZE_SAMPLES];
+        frame[10] = f32::NAN;
+        frame[20] = f32::INFINITY;
+        let _ = chain.process_frame(&mut frame, &params);
+        assert!(frame.iter().all(|s| s.is_finite()));
     }
 }

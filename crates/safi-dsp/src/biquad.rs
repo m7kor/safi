@@ -85,7 +85,11 @@ impl Biquad {
         let w0 = 2.0 * PI * fc / sample_rate;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
-        let alpha = sin_w0 * 0.5 * ((a + 1.0 / a) * (1.0 / slope.max(0.1) - 1.0) + 2.0).max(0.0).sqrt();
+        let alpha = sin_w0
+            * 0.5
+            * ((a + 1.0 / a) * (1.0 / slope.max(0.1) - 1.0) + 2.0)
+                .max(0.0)
+                .sqrt();
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
@@ -104,7 +108,11 @@ impl Biquad {
         let w0 = 2.0 * PI * fc / sample_rate;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
-        let alpha = sin_w0 * 0.5 * ((a + 1.0 / a) * (1.0 / slope.max(0.1) - 1.0) + 2.0).max(0.0).sqrt();
+        let alpha = sin_w0
+            * 0.5
+            * ((a + 1.0 / a) * (1.0 / slope.max(0.1) - 1.0) + 2.0)
+                .max(0.0)
+                .sqrt();
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
