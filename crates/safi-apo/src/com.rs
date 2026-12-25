@@ -356,7 +356,9 @@ impl SafiApoComObject {
             cfg_vtbl: &APO_CFG_VTBL,
             sysfx_vtbl: &SYSFX_VTBL,
             ref_count: AtomicU32::new(1),
-            channels: 1,
+            // Default to Stereo (2 ch) so Windows does not force stereo USB mics down to Mono
+            // before format negotiation; `apo_is_fmt` updates this to 1 or 2 to match the endpoint.
+            channels: 2,
             chain: SignalChain::new(TARGET_SAMPLE_RATE),
             params: shared_live_params(),
             in_buf: [0.0; FRAME_SIZE_SAMPLES],

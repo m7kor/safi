@@ -205,6 +205,12 @@ mod tests {
             assert_eq!((apo_vtbl.get_latency)(apo_ptr, &mut latency), S_OK);
             assert_eq!(latency, 350_000);
 
+            // Default channel count must be 2 (Stereo) so Windows preserves stereo USB mics
+            // prior to explicit Mono/Stereo format negotiation.
+            let mut ch: u32 = 0;
+            assert_eq!((apo_vtbl.get_input_channel_count)(apo_ptr, &mut ch), S_OK);
+            assert_eq!(ch, 2);
+
             let mut rt_ptr: *mut c_void = std::ptr::null_mut();
             assert_eq!(
                 (apo_vtbl.query_interface)(apo_ptr, &IID_IAPO_RT, &mut rt_ptr),
@@ -346,14 +352,17 @@ mod tests {
             assert_eq!(com::IID_ISYSTEM_EFFECTS.data3, 0x499A);
 
             // Identical in/out buffer pointers with BUFFER_VALID (1) (true APO_FLAG_INPLACE contract).
-            // Use a real 440 Hz AC sine across 4 frames so DC blocker + FIFO + RNNoise + limiter settle.
-            let mut shared_buf = [0.0_f32; FRAME_SIZE_SAMPLES * 4];
-            for (i, s) in shared_buf.iter_mut().enumerate() {
-                *s = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin();
+            // Use a real 440 Hz AC sine across 4 frames (interleaved Stereo 2 ch) so DC blocker + FIFO + RNNoise + limiter settle.
+            let frames = FRAME_SIZE_SAMPLES * 4;
+            let mut shared_buf = vec![0.0_f32; frames * 2];
+            for f in 0..frames {
+                let s = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * f as f32 / 48_000.0).sin();
+                shared_buf[f * 2] = s;
+                shared_buf[f * 2 + 1] = s;
             }
             let mut in_prop = com::ApoConnectionProperty {
                 p_buffer: shared_buf.as_mut_ptr(),
-                u32_valid_frame_count: shared_buf.len() as u32,
+                u32_valid_frame_count: frames as u32,
                 u32_buffer_flags: com::BUFFER_VALID,
                 u32_signature: 0,
             };
@@ -367,10 +376,10 @@ mod tests {
             let mut out_ptrs = [&mut out_prop as *mut com::ApoConnectionProperty];
             (rt_vtbl.apo_process)(rt_ptr, 1, in_ptrs.as_ptr(), 1, out_ptrs.as_mut_ptr());
             assert!(shared_buf.iter().all(|s| s.is_finite()));
-            assert_eq!(out_prop.u32_valid_frame_count, shared_buf.len() as u32);
+            assert_eq!(out_prop.u32_valid_frame_count, frames as u32);
             assert_eq!(out_prop.u32_buffer_flags, com::BUFFER_VALID);
             // Final frames MUST contain non-zero processed audio (regression test for BUFFER_SILENT = 1 bug).
-            let tail_peak = shared_buf[FRAME_SIZE_SAMPLES * 2..]
+            let tail_peak = shared_buf[FRAME_SIZE_SAMPLES * 4..]
                 .iter()
                 .copied()
                 .map(f32::abs)
@@ -382,10 +391,10 @@ mod tests {
 
             // Reset & verify BUFFER_SILENT with null input pointer outputs valid silence.
             assert_eq!((apo_vtbl.reset)(apo_ptr), S_OK);
-            let mut silent_out = [1.0_f32; FRAME_SIZE_SAMPLES];
+            let mut silent_out = vec![1.0_f32; FRAME_SIZE_SAMPLES * 2];
             let mut s_in = com::ApoConnectionProperty {
                 p_buffer: std::ptr::null_mut(),
-                u32_valid_frame_count: silent_out.len() as u32,
+                u32_valid_frame_count: FRAME_SIZE_SAMPLES as u32,
                 u32_buffer_flags: com::BUFFER_SILENT,
                 u32_signature: 0,
             };
